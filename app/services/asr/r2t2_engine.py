@@ -166,7 +166,10 @@ class R2T2Engine:
                 progress_callback=progress_callback,
             )
             result = audio.finish(
-                results, timestamp_scale, word_timestamps=word_timestamps
+                results,
+                timestamp_scale,
+                word_timestamps=word_timestamps,
+                snap_boundaries=(self.aligner is None),
             )
             if word_timestamps or enable_speaker_diarization:
                 result.word_timestamp_method = (

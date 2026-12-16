@@ -19,6 +19,118 @@ MAX_INTERJECTION_SECONDS = 2.0
 # Past this span a paragraph breaks at the next sentence end; at twice it, anywhere.
 MAX_PARAGRAPH_SECONDS = 60.0
 SENTENCE_ENDS = ("。", "！", "？", ".", "!", "?")
+CLAUSE_ENDS = ("，", ",", "；", ";", "：", ":")
+_CLOSING_AFTER_PUNC = frozenset("”’\"')）】》」』 ")
+
+
+def _is_boundary_mark(text: str, index: int, marks: tuple[str, ...]) -> bool:
+    ch = text[index]
+    if ch not in marks:
+        return False
+    before = text[index - 1] if index > 0 else ""
+    after = text[index + 1] if index + 1 < len(text) else ""
+    # Do not split inside numbers/versions/times such as 3.14 or 12:30.
+    if ch in ".:," and before.isdigit() and after.isdigit():
+        return False
+    return True
+
+
+def snap_speaker_boundaries_to_punctuation(
+    turns: Sequence[ASRSegmentResult],
+    *,
+    max_sentence_snap_chars: int = 8,
+    max_clause_snap_chars: int = 6,
+) -> list[ASRSegmentResult]:
+    """Snap estimated (uniform) speaker switch boundaries to nearby punctuation.
+
+    Prevents mid-word / 1-char boundary drift (e.g. '底座方 | 案。') when
+    ForcedAligner is disabled (ALIGNMENT_MODE=uniform), without losing or
+    altering any character of the transcript.
+    """
+    from .uniform_alignment import uniform_word_timestamps
+
+    if len(turns) < 2:
+        return list(turns)
+
+    adjusted = [replace(turn) for turn in turns]
+    all_marks = SENTENCE_ENDS + CLAUSE_ENDS
+
+    for idx in range(len(adjusted) - 1):
+        left = adjusted[idx]
+        right = adjusted[idx + 1]
+        if left.speaker_id == right.speaker_id or not left.text or not right.text:
+            continue
+        stripped_left = left.text.rstrip()
+        if stripped_left and stripped_left[-1] in all_marks:
+            continue
+
+        combined = left.text + right.text
+        orig_cut = len(left.text)
+
+        def find_best_cut() -> int | None:
+            best_cut: int | None = None
+            best_score: tuple[int, int] | None = None
+            window = max(max_sentence_snap_chars, max_clause_snap_chars)
+            low = max(0, orig_cut - window)
+            high = min(len(combined) - 1, orig_cut + window - 1)
+            for pos in range(low, high + 1):
+                if _is_boundary_mark(combined, pos, SENTENCE_ENDS):
+                    is_sentence = True
+                    limit = max_sentence_snap_chars
+                elif _is_boundary_mark(combined, pos, CLAUSE_ENDS):
+                    is_sentence = False
+                    limit = max_clause_snap_chars
+                else:
+                    continue
+                cut = pos + 1
+                while cut < len(combined) and combined[cut] in _CLOSING_AFTER_PUNC:
+                    cut += 1
+                if cut <= 0 or cut >= len(combined):
+                    continue
+                dist = abs(cut - orig_cut)
+                if dist > limit:
+                    continue
+                # Prefer the nearest acoustic-aligned punctuation; sentence-ending marks
+                # get a small 1-char tie-break bonus without jumping past a close comma.
+                score = (dist + (0 if is_sentence else 1), dist)
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_cut = cut
+            return best_cut
+
+        new_cut = find_best_cut()
+        if new_cut is None or new_cut == orig_cut:
+            continue
+
+        new_left_text = combined[:new_cut]
+        new_right_text = combined[new_cut:]
+        if not new_left_text.strip() or not new_right_text.strip():
+            continue
+
+        adjusted[idx] = replace(
+            left,
+            text=new_left_text,
+            word_tokens=(
+                uniform_word_timestamps(
+                    new_left_text, max(0.0, left.end_time - left.start_time)
+                )
+                if left.word_tokens
+                else None
+            ),
+        )
+        adjusted[idx + 1] = replace(
+            right,
+            text=new_right_text,
+            word_tokens=(
+                uniform_word_timestamps(
+                    new_right_text, max(0.0, right.end_time - right.start_time)
+                )
+                if right.word_tokens
+                else None
+            ),
+        )
+
+    return adjusted
 
 
 def _paragraph_full(

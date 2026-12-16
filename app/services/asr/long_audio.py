@@ -47,8 +47,13 @@ class PreparedLongAudio:
         timestamp_scale: float,
         *,
         word_timestamps: bool = True,
+        snap_boundaries: bool = False,
     ) -> ASRFullResult:
-        from .speaker_attribution import assign_speakers, consolidate_speaker_turns
+        from .speaker_attribution import (
+            assign_speakers,
+            consolidate_speaker_turns,
+            snap_speaker_boundaries_to_punctuation,
+        )
 
         absolute = [
             replace(result, start_time=segment.start_sec, end_time=segment.end_sec)
@@ -81,6 +86,8 @@ class PreparedLongAudio:
         speaker_segments = None
         if self.diarization is not None:
             output = consolidate_speaker_turns(output)
+            if snap_boundaries:
+                output = snap_speaker_boundaries_to_punctuation(output)
             speaker_segments = [
                 replace(
                     span,

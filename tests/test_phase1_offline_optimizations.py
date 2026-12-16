@@ -196,6 +196,41 @@ class Phase1OfflineOptimizationTests(unittest.IsolatedAsyncioTestCase):
         options = service.start_transcription.call_args.kwargs["options"]
         self.assertEqual(options.hotwords, "Languages: zh\n技术评审会\nAsrServe")
 
+    def test_uniform_speaker_boundary_snapping_fixes_mid_word_cuts(self) -> None:
+        from app.services.asr.speaker_attribution import (
+            snap_speaker_boundaries_to_punctuation,
+        )
+
+        turns = [
+            ASRSegmentResult("大家好，今天我们来评审一下语音识别底座方", 0.0, 8.0, "说话人1"),
+            ASRSegmentResult("案。好的，目前我们部署了说话人分离，实", 8.0, 20.6, "说话人2"),
+            ASRSegmentResult("测下来效果怎么样？包括并发延迟，非", 20.6, 30.2, "说话人1"),
+            ASRSegmentResult("常稳定。延迟在200ms以内。", 30.2, 45.2, "说话人2"),
+        ]
+        snapped = snap_speaker_boundaries_to_punctuation(turns)
+        self.assertEqual(
+            [t.text for t in snapped],
+            [
+                "大家好，今天我们来评审一下语音识别底座方案。",
+                "好的，目前我们部署了说话人分离，",
+                "实测下来效果怎么样？包括并发延迟，",
+                "非常稳定。延迟在200ms以内。",
+            ],
+        )
+        # Lossless invariant: full concatenated text is identical
+        self.assertEqual(
+            "".join(t.text for t in snapped), "".join(t.text for t in turns)
+        )
+
+        # English sentence boundary snap + decimal point protection
+        en_turns = [
+            ASRSegmentResult("I know you are all over the ", 0.0, 6.7, "说话人1"),
+            ASRSegmentResult("place. Well, version 3.14 works.", 6.7, 12.0, "说话人2"),
+        ]
+        en_snapped = snap_speaker_boundaries_to_punctuation(en_turns)
+        self.assertEqual(en_snapped[0].text, "I know you are all over the place. ")
+        self.assertEqual(en_snapped[1].text, "Well, version 3.14 works.")
+
 
 if __name__ == "__main__":
     unittest.main()
