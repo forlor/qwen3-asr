@@ -148,8 +148,9 @@ docker compose up -d
 docker compose logs -f asr
 ```
 
-### 3.3 常见部署排障
+### 3.3 日常代码更新与常见排障
 
+* **更新业务代码（无需重编镜像）**：`compose.yml` 已直接挂载 `./app:/app/app` 与 `./deploy:/app/deploy`，后续仅修改业务代码时只需 `git pull origin dev && docker compose restart asr` 即可生效；仅在修改 `pyproject.toml` 或 `Dockerfile.gpu.cu129` 依赖时才需要重新执行 `TARGET=cu129 ./build.sh`。
 * **`all predefined address pools have been fully subnetted`**：宿主机残留过多 Docker 空网络，执行 `docker network prune -f` 后再 `docker compose up -d`。
 * **切换指定显卡**：`nvidia-smi` 查空闲卡号后修改 `.env` 中的 `ASR_GPU=<卡号>`，再执行 `docker compose up -d`。
 * **日志里 `[ERROR] image_like_kwargs is part of BaseImageProcessor...`**：为 pinned `transformers` 版本的无害文档检查提示，非运行错误，可忽略。

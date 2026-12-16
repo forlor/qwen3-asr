@@ -21,3 +21,5 @@ services:
     volumes:
       - ${ASR_MODELS_DIR:-/opt/models/qwen3-asr}:/app/models
       - ./data:/app/data
+      - ./app:/app/app
+      - ./deploy:/app/deploy
