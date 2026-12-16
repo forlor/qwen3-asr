@@ -1,7 +1,10 @@
 # CUDA 12.9 (cu129) GPU image for NVIDIA drivers reporting CUDA Version 12.9 (R575+).
 # Works on both 48GB L20 (dev) and 24GB RTX A5000 (prod) without upgrading host drivers to CUDA 13.
-FROM ghcr.io/astral-sh/uv:0.9.22 AS uv
-FROM nvidia/cuda:12.9.2-cudnn-devel-ubuntu24.04
+# Defaults to NVIDIA official NGC registry (nvcr.io) to bypass Docker Hub / mirror 429 rate limits.
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.9.22
+ARG CUDA_BASE_IMAGE=nvcr.io/nvidia/cuda:12.9.2-cudnn-devel-ubuntu24.04
+FROM ${UV_IMAGE} AS uv
+FROM ${CUDA_BASE_IMAGE}
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
