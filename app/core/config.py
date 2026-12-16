@@ -29,11 +29,14 @@ class Settings:
 
     # 鉴权配置
     API_KEY: Optional[str] = None  # 从环境变量API_KEY读取，如果为None则鉴权可选
+    API_KEYS: dict[str, str] = {}  # 多租户鉴权，格式: tenant_a:token_a,tenant_b:token_b
 
     # 设备配置
     DEVICE: str = "cpu" if sys.platform == "darwin" else "cuda:0"
     R2T2_CPU_THREADS: int = 8
     ALIGNMENT_MODE: str = "forced"
+    # 可选显存上限（GB），0 表示不限制；在 48G L20 上设为 24 可精确模拟 24G A5000 显存预算
+    GPU_VRAM_BUDGET_GB: float = 0.0
 
     # 路径配置
     BASE_DIR: Path = Path(__file__).parent.parent.parent
@@ -51,11 +54,30 @@ class Settings:
     )
     R2T2_URL: str = ""
     R2T2_INTERNAL_TOKEN: str = ""
+    # 实时语音配置
+    REALTIME_VAD_MODE: str = "auto"  # auto | silero | rms
+    REALTIME_VAD_MODEL_PATH: str = str(BASE_DIR / "models/vad/silero_vad.jit")
+    REALTIME_VAD_THRESHOLD: float = 0.5
+    REALTIME_VAD_MIN_SILENCE_MS: int = 320
+    REALTIME_MAX_SESSION_SECONDS: int = 3600  # 0 表示不限制单连接时长
+
     # 音频处理配置
     MAX_AUDIO_SIZE: int = 2048 * 1024 * 1024  # 2GB
 
     # 音频分段配置
     MAX_SEGMENT_SEC: float = float(OFFLINE_MAX_SECONDS)
+    OFFLINE_MAX_CONCURRENT_REQUESTS: int = 1 if sys.platform == "darwin" else 2
+    OFFLINE_NO_DIARIZATION_SEGMENTER: str = "nemotron"
+
+    # 离线异步任务配置（内置 SQLite + 定时清理）
+    JOB_DB_PATH: str = str(BASE_DIR / "data" / "asr_jobs.db")
+    JOB_STORAGE_DIR: str = str(BASE_DIR / "data" / "job_files")
+    JOB_MAX_WORKERS: int = 1 if sys.platform == "darwin" else 2
+    JOB_RETENTION_HOURS: float = 24.0
+    JOB_MAX_COMPLETED_RECORDS: int = 5000
+    JOB_CLEANUP_INTERVAL_SECONDS: int = 300
+    JOB_WEBHOOK_TIMEOUT_SECONDS: float = 10.0
+    JOB_WEBHOOK_SECRET: str = ""
 
     def __init__(self) -> None:
         """从环境变量读取配置"""
@@ -79,6 +101,7 @@ class Settings:
 
         # 鉴权配置：空值/空白统一视为未配置
         self.API_KEY = (os.getenv("API_KEY") or "").strip() or None
+        self.API_KEYS = self._parse_api_keys(os.getenv("API_KEYS", ""))
 
         # 设备配置
         self.DEVICE = os.getenv("DEVICE", self.DEVICE)
@@ -90,6 +113,15 @@ class Settings:
         )
         if self.R2T2_CPU_THREADS < 1:
             raise ValueError("R2T2_CPU_THREADS must be greater than zero")
+
+        self.GPU_VRAM_BUDGET_GB = float(
+            os.getenv("GPU_VRAM_BUDGET_GB", str(self.GPU_VRAM_BUDGET_GB))
+        )
+        if (
+            not math.isfinite(self.GPU_VRAM_BUDGET_GB)
+            or self.GPU_VRAM_BUDGET_GB < 0
+        ):
+            raise ValueError("GPU_VRAM_BUDGET_GB must be non-negative")
 
         self.NEMOTRON_MODEL_PATH = os.path.expanduser(
             os.getenv("NEMOTRON_MODEL_PATH", self.NEMOTRON_MODEL_PATH)
@@ -113,6 +145,122 @@ class Settings:
             raise ValueError(
                 f"MAX_SEGMENT_SEC must be greater than zero and at most {OFFLINE_MAX_SECONDS}"
             )
+
+        default_offline_concurrency = 1 if self.DEVICE == "cpu" else 2
+        self.OFFLINE_MAX_CONCURRENT_REQUESTS = int(
+            os.getenv(
+                "OFFLINE_MAX_CONCURRENT_REQUESTS", str(default_offline_concurrency)
+            )
+        )
+        if not 1 <= self.OFFLINE_MAX_CONCURRENT_REQUESTS <= 16:
+            raise ValueError(
+                "OFFLINE_MAX_CONCURRENT_REQUESTS must be between 1 and 16"
+            )
+
+        self.OFFLINE_NO_DIARIZATION_SEGMENTER = (
+            os.getenv(
+                "OFFLINE_NO_DIARIZATION_SEGMENTER",
+                self.OFFLINE_NO_DIARIZATION_SEGMENTER,
+            )
+            .strip()
+            .lower()
+        )
+        if self.OFFLINE_NO_DIARIZATION_SEGMENTER not in {"nemotron", "vad"}:
+            raise ValueError(
+                "OFFLINE_NO_DIARIZATION_SEGMENTER must be nemotron or vad"
+            )
+
+        self.JOB_DB_PATH = os.path.expanduser(
+            os.getenv("JOB_DB_PATH", self.JOB_DB_PATH)
+        )
+        self.JOB_STORAGE_DIR = os.path.expanduser(
+            os.getenv("JOB_STORAGE_DIR", self.JOB_STORAGE_DIR)
+        )
+        self.JOB_MAX_WORKERS = int(
+            os.getenv("JOB_MAX_WORKERS", str(self.OFFLINE_MAX_CONCURRENT_REQUESTS))
+        )
+        if not 1 <= self.JOB_MAX_WORKERS <= 16:
+            raise ValueError("JOB_MAX_WORKERS must be between 1 and 16")
+        self.JOB_RETENTION_HOURS = float(
+            os.getenv("JOB_RETENTION_HOURS", str(self.JOB_RETENTION_HOURS))
+        )
+        if not math.isfinite(self.JOB_RETENTION_HOURS) or self.JOB_RETENTION_HOURS < 0:
+            raise ValueError("JOB_RETENTION_HOURS must be non-negative")
+        self.JOB_MAX_COMPLETED_RECORDS = int(
+            os.getenv(
+                "JOB_MAX_COMPLETED_RECORDS", str(self.JOB_MAX_COMPLETED_RECORDS)
+            )
+        )
+        if self.JOB_MAX_COMPLETED_RECORDS < 0:
+            raise ValueError("JOB_MAX_COMPLETED_RECORDS must be non-negative")
+        self.JOB_CLEANUP_INTERVAL_SECONDS = int(
+            os.getenv(
+                "JOB_CLEANUP_INTERVAL_SECONDS",
+                str(self.JOB_CLEANUP_INTERVAL_SECONDS),
+            )
+        )
+        if self.JOB_CLEANUP_INTERVAL_SECONDS < 5:
+            raise ValueError("JOB_CLEANUP_INTERVAL_SECONDS must be at least 5")
+        self.JOB_WEBHOOK_TIMEOUT_SECONDS = float(
+            os.getenv(
+                "JOB_WEBHOOK_TIMEOUT_SECONDS",
+                str(self.JOB_WEBHOOK_TIMEOUT_SECONDS),
+            )
+        )
+        self.JOB_WEBHOOK_SECRET = os.getenv(
+            "JOB_WEBHOOK_SECRET", self.JOB_WEBHOOK_SECRET
+        ).strip()
+
+        self.REALTIME_VAD_MODE = (
+            os.getenv("REALTIME_VAD_MODE", self.REALTIME_VAD_MODE).strip().lower()
+        )
+        if self.REALTIME_VAD_MODE not in {"auto", "silero", "rms"}:
+            raise ValueError("REALTIME_VAD_MODE must be auto, silero, or rms")
+        self.REALTIME_VAD_MODEL_PATH = os.path.expanduser(
+            os.getenv("REALTIME_VAD_MODEL_PATH", self.REALTIME_VAD_MODEL_PATH)
+        )
+        self.REALTIME_VAD_THRESHOLD = float(
+            os.getenv("REALTIME_VAD_THRESHOLD", str(self.REALTIME_VAD_THRESHOLD))
+        )
+        if not 0.05 <= self.REALTIME_VAD_THRESHOLD <= 0.95:
+            raise ValueError("REALTIME_VAD_THRESHOLD must be between 0.05 and 0.95")
+        self.REALTIME_VAD_MIN_SILENCE_MS = int(
+            os.getenv(
+                "REALTIME_VAD_MIN_SILENCE_MS", str(self.REALTIME_VAD_MIN_SILENCE_MS)
+            )
+        )
+        if not 100 <= self.REALTIME_VAD_MIN_SILENCE_MS <= 10000:
+            raise ValueError(
+                "REALTIME_VAD_MIN_SILENCE_MS must be between 100 and 10000"
+            )
+        self.REALTIME_MAX_SESSION_SECONDS = int(
+            os.getenv(
+                "REALTIME_MAX_SESSION_SECONDS",
+                str(self.REALTIME_MAX_SESSION_SECONDS),
+            )
+        )
+        if self.REALTIME_MAX_SESSION_SECONDS < 0:
+            raise ValueError("REALTIME_MAX_SESSION_SECONDS must be non-negative")
+
+    @staticmethod
+    def _parse_api_keys(raw: str) -> dict[str, str]:
+        """解析多租户 API_KEYS，支持 'tenant:token,tenant2:token2' 或 'token1,token2'。"""
+        result: dict[str, str] = {}
+        if not raw or not raw.strip():
+            return result
+        for idx, entry in enumerate(raw.split(","), 1):
+            item = entry.strip()
+            if not item:
+                continue
+            if ":" in item:
+                tenant, token = item.split(":", 1)
+                tenant = tenant.strip() or f"tenant_{idx}"
+                token = token.strip()
+            else:
+                tenant, token = f"tenant_{idx}", item
+            if token:
+                result[token] = tenant
+        return result
 
     def _parse_size(self, size_str: str) -> int:
         """解析带单位的大小字符串

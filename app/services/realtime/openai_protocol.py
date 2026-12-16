@@ -64,11 +64,18 @@ class Transcription(StrictConfig):
         return "\n".join(part for part in parts if part)
 
 
+class ServerVADConfig(StrictConfig):
+    type: Literal["server_vad"] = "server_vad"
+    threshold: float = Field(default=0.5, ge=0.05, le=0.95)
+    silence_duration_ms: int = Field(default=500, ge=100, le=5000)
+    prefix_padding_ms: int = Field(default=300, ge=0, le=2000)
+
+
 class AudioInput(StrictConfig):
     format: PCMFormat = Field(default_factory=PCMFormat)
     transcription: Transcription = Field(default_factory=Transcription)
-    # R2T2 streams continuously; the client owns utterance boundaries.
-    turn_detection: None = None
+    # Supports manual commit (None) or automatic neural/RMS server_vad turns.
+    turn_detection: ServerVADConfig | None = None
     noise_reduction: None = None
 
 

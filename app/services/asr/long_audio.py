@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterator, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Iterator, Optional, Sequence
 
 from app.core.config import settings
 from app.core.logging import log_inference_metrics
@@ -32,6 +32,7 @@ class OfflineASRRequest:
     word_timestamps: bool = False
     timestamp_scale: float = 1.0
     task_id: Optional[str] = None
+    progress_callback: Optional[Callable[[str, int, int], None]] = None
 
 
 @dataclass
@@ -105,7 +106,10 @@ def prepare_long_audio(
     model_id: str,
     task_id: str | None = None,
 ) -> Iterator[PreparedLongAudio]:
-    from app.utils.audio_splitter import AudioSplitter
+    from app.utils.audio_splitter import (
+        AudioSplitter,
+        detect_speech_intervals_lightweight,
+    )
 
     started = time.perf_counter()
     duration = 0.0
@@ -117,29 +121,46 @@ def prepare_long_audio(
         with tempfile.TemporaryDirectory(
             prefix="asr-segments-", dir=settings.TEMP_DIR
         ) as directory:
-            from app.utils.speaker_diarizer import get_speaker_diarizer
+            if (
+                not enable_speaker_diarization
+                and settings.OFFLINE_NO_DIARIZATION_SEGMENTER == "vad"
+            ):
+                speech_intervals = detect_speech_intervals_lightweight(audio_path)
+                if not speech_intervals:
+                    logger.info(
+                        "Lightweight VAD detected no activity; retaining audio for ASR fallback"
+                    )
+                diarization = None
+            else:
+                from app.utils.speaker_diarizer import get_speaker_diarizer
 
-            # Detection is shared by both modes; the flag only controls labels.
-            activity = get_speaker_diarizer().diarize(audio_path)
-            if not activity.segments:
-                logger.info(
-                    "Nemotron detected no activity; retaining audio for ASR fallback"
-                )
+                # Detection is shared by both modes unless lightweight VAD mode is enabled.
+                activity = get_speaker_diarizer().diarize(audio_path)
+                if not activity.segments:
+                    logger.info(
+                        "Nemotron detected no activity; retaining audio for ASR fallback"
+                    )
+                speech_intervals = activity.speech_intervals_ms()
+                diarization = activity if enable_speaker_diarization else None
             segments = AudioSplitter().split_audio_file(
                 audio_path,
                 output_dir=directory,
-                speech_segments=activity.speech_intervals_ms(),
+                speech_segments=speech_intervals,
             )
-            yield PreparedLongAudio(
-                segments, duration, activity if enable_speaker_diarization else None
-            )
+            yield PreparedLongAudio(segments, duration, diarization)
             status = "success"
     finally:
+        elapsed_sec = time.perf_counter() - started
+        from app.core.metrics import get_metrics
+
+        get_metrics().record_offline(
+            status=status, audio_duration_sec=duration, elapsed_sec=elapsed_sec
+        )
         log_inference_metrics(
             logger=logger,
             message="Long audio transcription finished",
             task_id=task_id,
-            duration_ms=(time.perf_counter() - started) * 1000,
+            duration_ms=elapsed_sec * 1000,
             audio_duration_sec=duration,
             model_id=model_id,
             status=status,

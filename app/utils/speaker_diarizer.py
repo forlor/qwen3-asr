@@ -11,7 +11,7 @@ import numpy as np
 import torch
 
 from ..core.config import settings
-from ..core.device import detect_device
+from ..core.device import apply_pytorch_vram_budget, detect_device
 from ..core.exceptions import DefaultServerErrorException
 
 if TYPE_CHECKING:
@@ -78,6 +78,7 @@ class SpeakerDiarizer:
             from transformers import AutoModelForAudioFrameClassification, AutoProcessor
 
             device = detect_device(settings.DEVICE)
+            apply_pytorch_vram_budget(device)
             processor = AutoProcessor.from_pretrained(
                 settings.NEMOTRON_MODEL_PATH, local_files_only=True
             )

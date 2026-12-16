@@ -20,3 +20,4 @@ services:
         required: false
     volumes:
       - ./models:/app/models
+      - ./data:/app/data

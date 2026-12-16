@@ -96,6 +96,7 @@ def create_app(model_factory=Model, *, max_sessions=None):
         )
 
     def capabilities():
+        max_seconds = settings.REALTIME_MAX_SESSION_SECONDS
         return {
             "model": MODEL_ID,
             "model_revision": MODEL_REVISION,
@@ -106,10 +107,11 @@ def create_app(model_factory=Model, *, max_sessions=None):
             "channels": 1,
             "chunk_seconds": app.state.chunk_samples / SAMPLE_RATE,
             "max_frame_seconds": 1,
-            "max_session_seconds": MAX_SECONDS,
+            "max_session_seconds": max_seconds,
             "max_sessions": capacity,
             "active_sessions": app.state.active,
             "language": "auto",
+            "vad_mode": settings.REALTIME_VAD_MODE,
             "word_timestamps": False,
             "speaker_diarization": False,
             "offline_transcription": True,
@@ -221,7 +223,8 @@ def create_app(model_factory=Model, *, max_sessions=None):
                     data = message.get("bytes")
                     if data is not None:
                         samples += validate_pcm(data)
-                        if samples > MAX_SECONDS * SAMPLE_RATE:
+                        max_seconds = settings.REALTIME_MAX_SESSION_SECONDS
+                        if max_seconds > 0 and samples > max_seconds * SAMPLE_RATE:
                             raise StreamError(
                                 "session_limit", "Maximum session duration exceeded"
                             )
@@ -242,6 +245,9 @@ def create_app(model_factory=Model, *, max_sessions=None):
                     delta = await asyncio.wait_for(
                         model.push(session, audio, final=final), 25
                     )
+                    language = getattr(session, "language", None) or getattr(
+                        session, "last_language", None
+                    )
                     event = {
                         "delta": delta,
                         "audio_ms": round(session.samples * 1000 / SAMPLE_RATE),
@@ -254,6 +260,8 @@ def create_app(model_factory=Model, *, max_sessions=None):
                         "utterance": utterance,
                         "utterance_end": final or session.utterance != utterance,
                     }
+                    if language is not None:
+                        event["language"] = language
                     if final:
                         event["text"] = session.text
                     await asyncio.wait_for(ws.send_json(event), 5)

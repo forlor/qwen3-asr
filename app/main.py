@@ -6,8 +6,10 @@ FastAPI应用创建和配置
 import warnings
 import os
 import logging
+import time
+import uuid
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi_offline import FastAPIOffline
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
@@ -72,10 +74,15 @@ async def lifespan(app: FastAPI):
     if integrity["invalid_models"]:
         raise RuntimeError("Required model integrity check failed")
     preload_models()
+    from .services.jobs import get_job_manager
+
+    job_manager = get_job_manager()
+    await job_manager.start()
     logger.info("R2T2, Nemotron and punctuation ready; alignment_mode=%s", settings.ALIGNMENT_MODE)
     try:
         yield
     finally:
+        await job_manager.stop()
         shutdown_executor()
 
         get_runtime_router().close()
@@ -110,6 +117,33 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def request_tracing_middleware(request: Request, call_next):
+        from .core.metrics import get_metrics
+        from .core.security import extract_bearer_token, resolve_tenant
+
+        request_id = (
+            request.headers.get("X-Request-ID") or f"req-{uuid.uuid4().hex[:12]}"
+        )
+        request.state.request_id = request_id
+        tenant = resolve_tenant(extract_bearer_token(request)) or "unauthorized"
+        request.state.tenant = tenant
+        started = time.perf_counter()
+        get_metrics().inc_http_request()
+        response = await call_next(request)
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        response.headers["X-Request-ID"] = request_id
+        logger.debug(
+            "HTTP %s %s -> %s (%.1fms) request_id=%s tenant=%s",
+            request.method,
+            request.url.path,
+            response.status_code,
+            elapsed_ms,
+            request_id,
+            tenant,
+        )
+        return response
 
     # 注册异常处理器
     app.add_exception_handler(APIException, api_exception_handler)

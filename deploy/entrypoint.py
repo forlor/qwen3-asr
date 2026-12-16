@@ -31,11 +31,30 @@ class Service:
     env: dict[str, str]
 
 
+def _resolve_healthcheck_token() -> str:
+    single = (os.environ.get("API_KEY") or "").strip()
+    if single:
+        return single
+    raw_keys = (os.environ.get("API_KEYS") or "").strip()
+    if not raw_keys:
+        return ""
+    for entry in raw_keys.split(","):
+        item = entry.strip()
+        if not item:
+            continue
+        token = item.split(":", 1)[1].strip() if ":" in item else item
+        if token:
+            return token
+    return ""
+
+
 def healthy(url: str, ready_key: str) -> bool:
     try:
         headers = {}
-        if url == api_url() and os.environ.get("API_KEY"):
-            headers["Authorization"] = "Bearer " + os.environ["API_KEY"].strip()
+        if url == api_url():
+            token = _resolve_healthcheck_token()
+            if token:
+                headers["Authorization"] = "Bearer " + token
         request = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(request, timeout=3) as response:
             payload = json.load(response)

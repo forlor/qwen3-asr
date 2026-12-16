@@ -25,16 +25,49 @@ from .protocol import (
     StreamConfig,
     OFFLINE_TAIL_SAMPLES,
 )
+from .vad import SpeechBoundaryDetector, create_vad_detector
 
 WINDOW_SAMPLES = 16 * SAMPLE_RATE
 DISCARD_SAMPLES = 8 * SAMPLE_RATE
 TAG = "<asr_text>"
 
+_LANGUAGE_MAP = {
+    "chinese": "zh",
+    "mandarin": "zh",
+    "cantonese": "yue",
+    "english": "en",
+    "japanese": "ja",
+    "korean": "ko",
+    "french": "fr",
+    "german": "de",
+    "spanish": "es",
+    "russian": "ru",
+}
+
+
+def parse_header_language(header: str) -> str | None:
+    """Extract normalized ISO-style language code from R2T2 metadata header."""
+    if not header:
+        return None
+    meta = header.split(TAG, 1)[0].strip()
+    match = re.search(r"language\s+([A-Za-z_-]+)", meta, flags=re.IGNORECASE)
+    if not match:
+        return None
+    raw = match.group(1).strip().lower()
+    if not raw or raw == "none":
+        return None
+    return _LANGUAGE_MAP.get(raw, raw)
+
 
 class Session:
     """Only this connection's task may mutate this state."""
 
-    def __init__(self, prompt: str, chunk_samples: int = CHUNK_SAMPLES) -> None:
+    def __init__(
+        self,
+        prompt: str,
+        chunk_samples: int = CHUNK_SAMPLES,
+        vad: SpeechBoundaryDetector | None = None,
+    ) -> None:
         self.chunk_samples = chunk_samples
         self.base_budget = max(4, math.ceil(4 * chunk_samples / CHUNK_SAMPLES))
         self.max_budget = max(16, 4 * self.base_budget)
@@ -49,11 +82,14 @@ class Session:
         self.parts = deque()  # (absolute audio end, committed text delta)
         self.text = ""
         self.header = ""
+        self.language: str | None = None
+        self.last_language: str | None = None
         self.request_id = None
         self.budget = self.max_budget  # Include room for the language header.
         self.steps = 0
         self.quiet_samples = 0
         self.has_speech = False
+        self.vad = vad if vad is not None else create_vad_detector()
         self.utterance = 0  # Pause-bounded; the gateway labels each one's speaker.
 
     @property
@@ -67,9 +103,12 @@ class Session:
         self.offset = self.samples
         self.parts.clear()
         self.header = ""
+        self.last_language = self.language or self.last_language
+        self.language = None
         self.budget = self.max_budget
         self.quiet_samples = 0
         self.has_speech = False
+        self.vad.reset()
         self.next_decode = self.samples + 2 * self.chunk_samples
         self.utterance += 1
 
@@ -140,13 +179,15 @@ class Model:
                 raise ValueError(
                     "R2T2_MAX_MODEL_LEN must exceed the offline output budget"
                 )
+            from app.core.device import compute_effective_vram_utilization
+
+            raw_gpu_util = float(os.getenv("R2T2_GPU_MEMORY_UTILIZATION", "0.30"))
+            effective_gpu_util = compute_effective_vram_utilization(raw_gpu_util)
             self.engine = AsyncLLM.from_engine_args(
                 AsyncEngineArgs(
                     model=path,
                     revision=revision,
-                    gpu_memory_utilization=float(
-                        os.getenv("R2T2_GPU_MEMORY_UTILIZATION", "0.30")
-                    ),
+                    gpu_memory_utilization=effective_gpu_util,
                     max_model_len=max_model_len,
                     max_num_seqs=max_sessions + OFFLINE_CONCURRENCY,
                     max_num_batched_tokens=2048,
@@ -226,19 +267,18 @@ class Model:
         self, session: Session, audio: np.ndarray, *, final: bool = False
     ) -> str:
         session.append(audio)
+        should_end_utterance = False
         if len(audio):
-            # A soft utterance boundary, not a speech filter: every input sample
-            # is decoded. A pause releases the previous language/text constraint.
-            if float(np.sqrt(np.mean(np.square(audio)))) < 0.004:
-                session.quiet_samples += len(audio)
-            else:
-                session.quiet_samples = 0
-                session.has_speech = True
+            # Soft utterance boundary driven by configured neural VAD (or RMS fallback).
+            vad_step = session.vad.feed(audio)
+            session.has_speech = vad_step.has_speech
+            session.quiet_samples = int(vad_step.silence_ms * SAMPLE_RATE / 1000)
+            should_end_utterance = vad_step.should_end_utterance
         if not session.size:
             return ""
         if not final and session.samples < session.next_decode:
-            # Keep pause detection at 160 ms even when decoding runs less often.
-            if session.has_speech and session.quiet_samples >= 2 * CHUNK_SAMPLES:
+            # Keep pause detection responsive even when decoding runs less often.
+            if should_end_utterance:
                 delta = await self.push(
                     session, np.empty(0, dtype=np.float32), final=True
                 )
@@ -283,6 +323,9 @@ class Model:
         # R2T2 may emit "language None" even with real speech. It is still a
         # complete metadata header: dropping it would make later text unparseable.
         session.header = meta + TAG
+        session.language = parse_header_language(session.header)
+        if session.language is not None:
+            session.last_language = session.language
         if not final:
             # Keep one token uncommitted, including any incomplete UTF-8 token.
             ids = self.tokenizer.encode(candidate, add_special_tokens=False)
@@ -302,11 +345,7 @@ class Model:
             else min(session.max_budget, session.budget + 1)
         )
         session.steps += 1
-        if (
-            not final
-            and session.has_speech
-            and session.quiet_samples >= 2 * CHUNK_SAMPLES
-        ):
+        if not final and should_end_utterance:
             delta += await self.push(session, np.empty(0, dtype=np.float32), final=True)
             session.reset_window()
         return delta

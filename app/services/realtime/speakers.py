@@ -37,10 +37,10 @@ class SpeakerStream:
         self.offset = 0  # Absolute sample of self.audio[0].
         self.samples = 0
         self.frames = 0
-        self.activity = np.zeros(
-            (MAX_SECONDS * SAMPLE_RATE // FRAME_SAMPLES + 200, SpeakerDiarizer.MAX_SPEAKERS),
-            dtype=bool,
-        )
+        # Rolling window of speaker activity frames; trimmed as utterances are labelled
+        # so multi-hour live streams keep constant bounded memory.
+        self._activity = np.empty((0, SpeakerDiarizer.MAX_SPEAKERS), dtype=bool)
+        self._activity_start_frame = 0
         self.cache = None
         self.ended = False
         self.finished = self.model is None
@@ -79,7 +79,20 @@ class SpeakerStream:
         ):
             index, start, end = self.pending.popleft()
             events.append({"utterance": index, "speaker": self._label(start, end)})
+        self._trim_activity()
         return events
+
+    def _trim_activity(self) -> None:
+        """Discard frames earlier than the oldest pending utterance to bound memory."""
+        if self.pending:
+            keep_from = min(item[1] // FRAME_SAMPLES for item in self.pending)
+        else:
+            # Keep a small 10s tail so utterances arriving shortly after audio still match.
+            keep_from = max(self._activity_start_frame, self.frames - 1000)
+        drop = keep_from - self._activity_start_frame
+        if drop > 500:
+            self._activity = self._activity[drop:]
+            self._activity_start_frame += drop
 
     def _next_chunk(self):
         if self.finished:
@@ -114,9 +127,14 @@ class SpeakerStream:
         return active, output.speaker_cache
 
     def _accept(self, active, last) -> None:
-        end = min(len(self.activity), self.frames + len(active))
-        self.activity[self.frames : end] = active[: end - self.frames]
-        self.frames = end
+        active_bool = np.asarray(active, dtype=bool)
+        if len(active_bool):
+            self._activity = (
+                np.concatenate([self._activity, active_bool], axis=0)
+                if len(self._activity)
+                else active_bool
+            )
+            self.frames += len(active_bool)
         self.finished = last
         keep = self.processor.audio_chunk_start(self.frames)
         if keep > self.offset:
@@ -126,7 +144,9 @@ class SpeakerStream:
     def _label(self, start: int, end: int) -> str | None:
         if self.model is None:
             return None
-        counts = self.activity[start // FRAME_SAMPLES : end // FRAME_SAMPLES].sum(axis=0)
+        rel_start = max(0, start // FRAME_SAMPLES - self._activity_start_frame)
+        rel_end = max(rel_start, end // FRAME_SAMPLES - self._activity_start_frame)
+        counts = self._activity[rel_start:rel_end].sum(axis=0)
         if not counts.any():
             return None
         # ponytail: one dominant speaker per utterance; a turn change without a

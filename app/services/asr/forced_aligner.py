@@ -5,7 +5,9 @@ from __future__ import annotations
 import importlib
 import logging
 import os
+import threading
 import time
+from contextlib import nullcontext
 
 import librosa
 import numpy as np
@@ -29,12 +31,14 @@ def _build_alignment_prompt(tokens: list[str]) -> str:
 
 
 def _gpu_memory_utilization() -> float:
+    from app.core.device import compute_effective_vram_utilization
+
     value = float(os.getenv("FORCED_ALIGNER_GPU_MEMORY_UTILIZATION", "0.15"))
     if not 0.0 < value <= 1.0:
         raise ValueError(
             "FORCED_ALIGNER_GPU_MEMORY_UTILIZATION must be greater than zero and at most one"
         )
-    return value
+    return compute_effective_vram_utilization(value)
 
 
 class ForcedAligner:
@@ -66,6 +70,7 @@ class ForcedAligner:
         config = self._forced_aligner.llm_engine.vllm_config.model_config.hf_config
         self._timestamp_token_id = int(config.timestamp_token_id)
         self._timestamp_segment_time = float(config.timestamp_segment_time)
+        self._lock = threading.Lock()
 
     def align_transcript(
         self,
@@ -77,59 +82,61 @@ class ForcedAligner:
         if not tokens:
             return []
 
-        aligner = self._forced_aligner
-        stage_started = time.monotonic()
-        logger.info(
-            "Qwen GPU alignment started: file=%s units=%s",
-            os.path.basename(audio_path),
-            len(tokens),
-        )
-        prompt = _build_alignment_prompt(tokens)
-        audio_array = audio if audio is not None else _load_audio(audio_path)
-        outputs = aligner.encode(
-            [{"prompt": prompt, "multi_modal_data": {"audio": audio_array}}],
-            pooling_task="token_classify",
-        )
-        output = outputs[0]
-        logits = output.outputs.data
-        predictions = (
-            logits.argmax(-1)
-            if hasattr(logits, "argmax")
-            else np.argmax(logits, axis=-1)
-        )
-        ts_predictions = [
-            float(pred.item() if hasattr(pred, "item") else pred)
-            * float(self._timestamp_segment_time or 0.0)
-            for tid, pred in zip(output.prompt_token_ids, predictions)
-            if int(tid) == int(self._timestamp_token_id or -1)
-        ]
-
-        expected_timestamps = len(tokens) * 2
-        if len(ts_predictions) != expected_timestamps:
-            raise RuntimeError(
-                "Forced aligner timestamp count mismatch: "
-                f"expected={expected_timestamps}, got={len(ts_predictions)}, tokens={len(tokens)}"
-            )
-
-        fixed_timestamps = repair_timestamps(
-            ts_predictions, len(audio_array) * 1000.0 / _DEFAULT_SAMPLE_RATE
-        )
-        repaired = sum(a != b for a, b in zip(ts_predictions, fixed_timestamps))
-        if repaired:
-            logger.warning(
-                "Repaired forced alignment timestamps: file=%s changed=%s total=%s",
+        lock = getattr(self, "_lock", None)
+        with lock if lock is not None else nullcontext():
+            aligner = self._forced_aligner
+            stage_started = time.monotonic()
+            logger.info(
+                "Qwen GPU alignment started: file=%s units=%s",
                 os.path.basename(audio_path),
-                repaired,
-                expected_timestamps,
+                len(tokens),
             )
-        aligned: list[dict[str, float | str]] = []
-        for index, token in enumerate(tokens):
-            start_ms = fixed_timestamps[index * 2]
-            end_ms = fixed_timestamps[index * 2 + 1]
-            aligned.append({"text": token, "start_ms": start_ms, "end_ms": end_ms})
-        logger.info(
-            "Qwen GPU alignment finished: units=%s elapsed_seconds=%.2f",
-            len(aligned),
-            time.monotonic() - stage_started,
-        )
-        return aligned
+            prompt = _build_alignment_prompt(tokens)
+            audio_array = audio if audio is not None else _load_audio(audio_path)
+            outputs = aligner.encode(
+                [{"prompt": prompt, "multi_modal_data": {"audio": audio_array}}],
+                pooling_task="token_classify",
+            )
+            output = outputs[0]
+            logits = output.outputs.data
+            predictions = (
+                logits.argmax(-1)
+                if hasattr(logits, "argmax")
+                else np.argmax(logits, axis=-1)
+            )
+            ts_predictions = [
+                float(pred.item() if hasattr(pred, "item") else pred)
+                * float(self._timestamp_segment_time or 0.0)
+                for tid, pred in zip(output.prompt_token_ids, predictions)
+                if int(tid) == int(self._timestamp_token_id or -1)
+            ]
+
+            expected_timestamps = len(tokens) * 2
+            if len(ts_predictions) != expected_timestamps:
+                raise RuntimeError(
+                    "Forced aligner timestamp count mismatch: "
+                    f"expected={expected_timestamps}, got={len(ts_predictions)}, tokens={len(tokens)}"
+                )
+
+            fixed_timestamps = repair_timestamps(
+                ts_predictions, len(audio_array) * 1000.0 / _DEFAULT_SAMPLE_RATE
+            )
+            repaired = sum(a != b for a, b in zip(ts_predictions, fixed_timestamps))
+            if repaired:
+                logger.warning(
+                    "Repaired forced alignment timestamps: file=%s changed=%s total=%s",
+                    os.path.basename(audio_path),
+                    repaired,
+                    expected_timestamps,
+                )
+            aligned: list[dict[str, float | str]] = []
+            for index, token in enumerate(tokens):
+                start_ms = fixed_timestamps[index * 2]
+                end_ms = fixed_timestamps[index * 2 + 1]
+                aligned.append({"text": token, "start_ms": start_ms, "end_ms": end_ms})
+            logger.info(
+                "Qwen GPU alignment finished: units=%s elapsed_seconds=%.2f",
+                len(aligned),
+                time.monotonic() - stage_started,
+            )
+            return aligned

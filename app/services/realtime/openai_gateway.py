@@ -15,22 +15,25 @@ import soxr
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
+from app.core.config import settings
+from app.core.metrics import get_metrics
 from app.core.security import validate_token_value, validate_websocket_token
 
 from .client import get_capabilities, open_stream, receive_event
 from .openai_protocol import (
     MAX_APPEND_BYTES,
     MAX_EVENT_BYTES,
+    ServerVADConfig,
     TranscriptionSessionConfig,
 )
 from .protocol import (
     BYTES_PER_SECOND,
-    MAX_SECONDS,
     SAMPLE_RATE,
     StreamConfig,
     StreamError,
     supervise,
 )
+from .vad import create_vad_detector
 
 logger = logging.getLogger(__name__)
 
@@ -67,12 +70,22 @@ class _Turn:
         self.rate = session.config.audio.input.format.rate
         self.resampler = PCMResampler(self.rate)
         self.samples = 0
+        self.max_samples = 0
         self.text = ""
         self.committed = False
         self.failed = False
         self.context = None
         self.upstream = None
         self.reader = None
+        td = session.config.audio.input.turn_detection
+        self.vad = (
+            create_vad_detector(
+                threshold=td.threshold, min_silence_ms=td.silence_duration_ms
+            )
+            if isinstance(td, ServerVADConfig)
+            else None
+        )
+        self.speech_started = False
 
     async def start(self) -> None:
         context = open_stream(
@@ -82,7 +95,13 @@ class _Turn:
         )
         self.upstream, ready = await context.__aenter__()
         self.context = context
-        self.max_samples = min(MAX_SECONDS, ready["max_session_seconds"]) * self.rate
+        upstream_limit = int(ready.get("max_session_seconds", 0))
+        limits = [
+            limit
+            for limit in (settings.REALTIME_MAX_SESSION_SECONDS, upstream_limit)
+            if limit > 0
+        ]
+        self.max_samples = min(limits) * self.rate if limits else 0
         self.reader = asyncio.create_task(self.read())
 
     async def send_pcm(self, data: bytes) -> None:
@@ -91,11 +110,25 @@ class _Turn:
                 self.upstream.send(data[start : start + BYTES_PER_SECOND]), 5
             )
 
-    async def append(self, data: bytes) -> None:
-        if self.samples + len(data) // 2 > self.max_samples:
+    async def append(self, data: bytes) -> bool:
+        if self.max_samples > 0 and self.samples + len(data) // 2 > self.max_samples:
             raise StreamError("session_limit", "Maximum turn audio duration exceeded")
         self.samples += len(data) // 2
-        await self.send_pcm(self.resampler.push(data))
+        pcm16 = self.resampler.push(data)
+        await self.send_pcm(pcm16)
+        if self.vad is not None and pcm16:
+            f32 = np.frombuffer(pcm16, dtype="<i2").astype(np.float32) / 32768.0
+            step = self.vad.feed(f32)
+            if step.speech_started and not self.speech_started:
+                self.speech_started = True
+                await self.session.send(
+                    "input_audio_buffer.speech_started",
+                    audio_start_ms=round(self.samples * 1000 / self.rate),
+                    item_id=self.item_id,
+                )
+            if step.should_end_utterance:
+                return True
+        return False
 
     async def read(self) -> None:
         try:
@@ -234,6 +267,36 @@ class _Session:
             turn, self.turn = self.turn, None
             await turn.close()
 
+    async def _commit_turn(self) -> None:
+        if self.turn is None or self.turn.samples < self.turn.rate // 10:
+            raise StreamError(
+                "input_audio_buffer_commit_empty",
+                "Commit requires at least 100 ms of audio",
+            )
+        turn = self.turn
+        turn.committed = True
+        await self.send(
+            "input_audio_buffer.committed",
+            item_id=turn.item_id,
+            previous_item_id=self.previous_item_id,
+        )
+        await self.item(
+            turn,
+            "conversation.item.created"
+            if self.legacy
+            else "conversation.item.added",
+        )
+        self.previous_item_id = turn.item_id
+        try:
+            await turn.finish()
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            await turn.fail(error)
+            raise
+        finally:
+            await self.clear()
+
     async def dispatch(self, event: dict) -> None:
         kind = event.get("type")
         if kind in ("session.update", "transcription_session.update"):
@@ -293,9 +356,11 @@ class _Session:
             if not audio:
                 return
             rate = self.config.audio.input.format.rate
+            max_seconds = settings.REALTIME_MAX_SESSION_SECONDS
             if (
-                self.samples + len(audio) // 2 * SAMPLE_RATE / rate
-                > MAX_SECONDS * SAMPLE_RATE
+                max_seconds > 0
+                and self.samples + len(audio) // 2 * SAMPLE_RATE / rate
+                > max_seconds * SAMPLE_RATE
             ):
                 raise StreamError(
                     "session_limit", "Maximum session audio duration exceeded"
@@ -303,37 +368,17 @@ class _Session:
             if self.turn is None:
                 self.turn = _Turn(self)
                 await self.turn.start()
-            await self.turn.append(audio)
+            should_commit = await self.turn.append(audio)
             self.samples += len(audio) // 2 * SAMPLE_RATE / rate
-        elif kind == "input_audio_buffer.commit":
-            if self.turn is None or self.turn.samples < self.turn.rate // 10:
-                raise StreamError(
-                    "input_audio_buffer_commit_empty",
-                    "Commit requires at least 100 ms of audio",
+            if should_commit and self.turn.samples >= self.turn.rate // 10:
+                await self.send(
+                    "input_audio_buffer.speech_stopped",
+                    audio_end_ms=round(self.turn.samples * 1000 / self.turn.rate),
+                    item_id=self.turn.item_id,
                 )
-            turn = self.turn
-            turn.committed = True
-            await self.send(
-                "input_audio_buffer.committed",
-                item_id=turn.item_id,
-                previous_item_id=self.previous_item_id,
-            )
-            await self.item(
-                turn,
-                "conversation.item.created"
-                if self.legacy
-                else "conversation.item.added",
-            )
-            self.previous_item_id = turn.item_id
-            try:
-                await turn.finish()
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:
-                await turn.fail(error)
-                raise
-            finally:
-                await self.clear()
+                await self._commit_turn()
+        elif kind == "input_audio_buffer.commit":
+            await self._commit_turn()
         elif kind == "input_audio_buffer.clear":
             await self.clear()
             await self.send("input_audio_buffer.cleared")
@@ -417,6 +462,8 @@ async def handle_openai_realtime(websocket: WebSocket) -> None:
         await websocket.close(code=1008)
         return
     await websocket.accept(subprotocol="realtime" if "realtime" in protocols else None)
+    metrics = get_metrics()
+    metrics.realtime_session_start()
     session = _Session(websocket)
     try:
         if websocket.query_params.get("intent", "transcription") != "transcription":
@@ -447,6 +494,7 @@ async def handle_openai_realtime(websocket: WebSocket) -> None:
             )
             await session.error(code, message, error_type=error_type)
     finally:
+        metrics.realtime_session_end()
         try:
             await session.clear()
         finally:

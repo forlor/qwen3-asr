@@ -178,7 +178,7 @@ class AudioSplitter:
         *,
         speech_segments: List[Tuple[int, int]],
     ) -> List[AudioSegment]:
-        """分割音频文件
+        """分割音频文件（对标准 16kHz 单声道 WAV 按段流式读取，避免整文件常驻内存）
 
         Args:
             audio_path: 音频文件路径
@@ -190,7 +190,79 @@ class AudioSplitter:
             音频片段列表
         """
         try:
-            # 加载音频
+            # 优先走 soundfile 流式按帧读取（避免 2GB 长音频一次性解码进内存）
+            info = None
+            try:
+                info = sf.info(audio_path)
+            except Exception:
+                info = None
+
+            if (
+                info is not None
+                and info.samplerate == self.DEFAULT_SAMPLE_RATE
+                and info.channels == 1
+            ):
+                sr = int(info.samplerate)
+                total_frames = int(info.frames)
+                total_duration_ms = (total_frames * 1000 + sr - 1) // sr
+                logger.info(f"音频总时长: {total_duration_ms / 1000:.2f}秒")
+
+                if total_frames * 1000 <= self.split_trigger_ms * sr:
+                    logger.info("音频时长在限制内，无需分割")
+                    return [
+                        AudioSegment(
+                            start_ms=0,
+                            end_ms=total_duration_ms,
+                            audio_data=None,
+                            temp_file=audio_path,
+                        )
+                    ]
+
+                merged_segments = self.merge_segments_greedy(
+                    speech_segments, total_duration_ms
+                )
+                logger.info(
+                    "重分段完成: 来源=切点分段, 原始语音区间=%d, 输出=%d",
+                    len(speech_segments),
+                    len(merged_segments),
+                )
+
+                output_dir = output_dir or settings.TEMP_DIR
+                os.makedirs(output_dir, exist_ok=True)
+
+                audio_segments: List[AudioSegment] = []
+                with sf.SoundFile(audio_path, mode="r") as reader:
+                    for idx, (start_ms, end_ms) in enumerate(merged_segments):
+                        start_sample = min(total_frames, start_ms * sr // 1000)
+                        end_sample = min(total_frames, end_ms * sr // 1000)
+                        frames_to_read = max(0, end_sample - start_sample)
+                        reader.seek(start_sample)
+                        segment_data = reader.read(
+                            frames_to_read, dtype="float32", always_2d=False
+                        )
+
+                        temp_file = tempfile.NamedTemporaryFile(
+                            delete=False,
+                            suffix=".wav",
+                            dir=output_dir,
+                            prefix=f"segment_{idx:03d}_",
+                        )
+                        temp_path = temp_file.name
+                        temp_file.close()
+
+                        sf.write(temp_path, segment_data, sr)
+                        audio_segments.append(
+                            AudioSegment(
+                                start_ms=start_ms,
+                                end_ms=end_ms,
+                                audio_data=None,
+                                temp_file=temp_path,
+                            )
+                        )
+                logger.info(f"音频切分完成，共 {len(audio_segments)} 个分段")
+                return audio_segments
+
+            # 非标准 16kHz 单声道 WAV 回退 librosa 加载
             audio_data, sr = librosa.load(audio_path, sr=self.DEFAULT_SAMPLE_RATE)
             total_duration_ms = (len(audio_data) * 1000 + int(sr) - 1) // int(sr)
 
@@ -224,14 +296,10 @@ class AudioSplitter:
 
             audio_segments = []
             for idx, (start_ms, end_ms) in enumerate(merged_segments):
-                # 计算采样点范围
                 start_sample = start_ms * int(sr) // 1000
                 end_sample = end_ms * int(sr) // 1000
-
-                # 提取音频片段
                 segment_data = audio_data[start_sample:end_sample]
 
-                # 保存到临时文件
                 temp_file = tempfile.NamedTemporaryFile(
                     delete=False,
                     suffix=".wav",
@@ -263,3 +331,57 @@ class AudioSplitter:
         except Exception as e:
             logger.error(f"音频分割失败: {e}")
             raise DefaultServerErrorException(f"音频分割失败: {str(e)}")
+
+
+def detect_speech_intervals_lightweight(
+    audio_path: str,
+    *,
+    frame_ms: int = 30,
+    energy_threshold: float = 0.008,
+    min_silence_ms: int = 500,
+    min_speech_ms: int = 250,
+) -> List[Tuple[int, int]]:
+    """轻量级流式能量语音活动区间检测（无需加载 Nemotron，用于无说话人分离快速切分）。"""
+    intervals: List[Tuple[int, int]] = []
+    with sf.SoundFile(audio_path, mode="r") as reader:
+        sr = int(reader.samplerate)
+        frame_samples = max(1, sr * frame_ms // 1000)
+        chunk_frames = frame_samples * 500  # ~15s per chunk
+        in_speech = False
+        speech_start_ms = 0
+        silence_ms = 0
+        current_ms = 0
+
+        while True:
+            block = reader.read(chunk_frames, dtype="float32", always_2d=False)
+            if len(block) == 0:
+                break
+            if getattr(block, "ndim", 1) > 1:
+                block = block.mean(axis=1)
+            total = len(block)
+            pos = 0
+            while pos < total:
+                frame = block[pos : pos + frame_samples]
+                dur_ms = max(1, int(len(frame) * 1000 / sr))
+                rms = float(np.sqrt(np.mean(np.square(frame)))) if len(frame) else 0.0
+                if rms >= energy_threshold:
+                    if not in_speech:
+                        in_speech = True
+                        speech_start_ms = current_ms
+                    silence_ms = 0
+                elif in_speech:
+                    silence_ms += dur_ms
+                    if silence_ms >= min_silence_ms:
+                        end_ms = max(speech_start_ms, current_ms + dur_ms - silence_ms)
+                        if end_ms - speech_start_ms >= min_speech_ms:
+                            intervals.append((speech_start_ms, end_ms))
+                        in_speech = False
+                        silence_ms = 0
+                current_ms += dur_ms
+                pos += frame_samples
+
+        if in_speech:
+            end_ms = max(speech_start_ms, current_ms - silence_ms)
+            if end_ms - speech_start_ms >= min_speech_ms:
+                intervals.append((speech_start_ms, end_ms))
+    return intervals

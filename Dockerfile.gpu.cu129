@@ -1,0 +1,65 @@
+# CUDA 12.9 (cu129) GPU image for NVIDIA drivers reporting CUDA Version 12.9 (R575+).
+# Works on both 48GB L20 (dev) and 24GB RTX A5000 (prod) without upgrading host drivers to CUDA 13.
+FROM ghcr.io/astral-sh/uv:0.9.22 AS uv
+FROM nvidia/cuda:12.9.2-cudnn-devel-ubuntu24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    HF_HOME=/app/models/huggingface \
+    HF_HUB_DISABLE_PROGRESS_BARS=1 \
+    TOKENIZERS_PARALLELISM=false \
+    PATH=/opt/venv/bin:$PATH \
+    UV_PROJECT_ENVIRONMENT=/opt/venv \
+    OMP_NUM_THREADS=4 \
+    OPENBLAS_NUM_THREADS=4 \
+    VLLM_NO_USAGE_STATS=1
+
+# CUDA's development image supplies nvcc for runtime FlashInfer compilation.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 python3-dev python3-venv ca-certificates build-essential \
+        ffmpeg sox libsox-dev libsndfile1 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=uv /uv /usr/local/bin/uv
+WORKDIR /app
+COPY pyproject.toml uv.lock /app/
+
+# 1) Install all locked base dependencies (FastAPI, FunASR, ModelScope, pinned transformers, etc.).
+RUN --mount=type=cache,target=/root/.cache/uv \
+    env -u UV_OVERRIDE uv sync --frozen --no-dev --no-install-project --extra cpu
+
+# 2) Swap in the official CUDA 12.9 (cu129) PyTorch + vLLM 0.30.0+cu129 stack
+#    while keeping the pinned transformers commit required by Nemotron-3-Diarization.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --python /opt/venv/bin/python \
+        --index-strategy unsafe-best-match \
+        --extra-index-url https://download.pytorch.org/whl/cu129 \
+        --extra-index-url https://wheels.vllm.ai/0.30.0/cu129 \
+        --extra-index-url https://flashinfer.ai/whl \
+        "torch==2.13.0+cu129" \
+        "torchaudio==2.11.0+cu129" \
+        "torchvision==0.28.0+cu129" \
+        "flashinfer-cubin==0.6.18.post1" \
+        "vllm[audio]==0.30.0+cu129" \
+        "transformers @ https://github.com/huggingface/transformers/archive/27166ea03f12c940f23176a904ab1d2ff1a3dcbb.zip" \
+        "fastapi==0.136.3" \
+        "huggingface_hub==1.33.0" \
+        "scipy==1.15.3" \
+        "soundfile==0.13.1" \
+        "soxr==1.0.0" \
+    && uv pip check --python /opt/venv/bin/python
+
+RUN python -c "import torch, torchaudio, transformers, vllm; \
+    assert (torch.version.cuda or '').startswith('12.9'), f'Expected CUDA 12.9, got {torch.version.cuda}'; \
+    from transformers import PreTrainedModel, AutoModelForAudioFrameClassification, AutoProcessor; \
+    from vllm.transformers_utils.processors.qwen3_asr import Qwen3ASRProcessor; \
+    print('Verified cu129 stack:', torch.__version__, 'CUDA', torch.version.cuda, 'vLLM', vllm.__version__)"
+
+COPY app /app/app
+COPY deploy /app/deploy
+COPY start.py /app/start.py
+RUN mkdir -p /app/temp /app/logs /app/data
+EXPOSE 8000
+HEALTHCHECK --interval=15s --timeout=10s --start-period=600s --retries=3 \
+    CMD ["python", "/app/start.py", "--healthcheck"]
+ENTRYPOINT ["python", "/app/start.py"]

@@ -28,7 +28,7 @@ RUN python -c "import torch, torchaudio, transformers, vllm; from transformers i
 COPY app /app/app
 COPY deploy /app/deploy
 COPY start.py /app/start.py
-RUN mkdir -p /app/temp /app/logs
+RUN mkdir -p /app/temp /app/logs /app/data
 EXPOSE 8000
 HEALTHCHECK --interval=15s --timeout=10s --start-period=600s --retries=3 \
     CMD ["python", "/app/start.py", "--healthcheck"]

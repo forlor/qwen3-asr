@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from app.core.config import settings
 from app.core.executor import run_sync
 from app.services.asr.engines import ASRFullResult
 from app.services.asr.long_audio import OfflineASRRequest
@@ -37,12 +38,28 @@ class RuntimeEngineLease:
 
 
 class RuntimeRouter:
-    def __init__(self) -> None:
+    def __init__(self, max_concurrent: int | None = None) -> None:
         self._manager = get_model_manager()
         self._engine: R2T2Engine | None = None
         self._init_lock = threading.Lock()
-        # The synchronous forced aligner cannot overlap calls.
-        self._inference_lock = asyncio.Lock()
+        capacity = (
+            max_concurrent
+            if max_concurrent is not None
+            else settings.OFFLINE_MAX_CONCURRENT_REQUESTS
+        )
+        self._max_concurrent = max(1, int(capacity))
+        # Fine-grained locks protect ForcedAligner / Nemotron / punctuation;
+        # this semaphore bounds concurrent offline pipelines cleanly.
+        self._inference_semaphore = asyncio.Semaphore(self._max_concurrent)
+        self._active_offline = 0
+
+    @property
+    def active_offline_requests(self) -> int:
+        return self._active_offline
+
+    @property
+    def max_concurrent_offline(self) -> int:
+        return self._max_concurrent
 
     def resolve_model_id(self, model_id: str | None) -> str:
         return self._manager.get_declared_entry_config(model_id).model_id
@@ -69,6 +86,8 @@ class RuntimeRouter:
         memory: dict[str, object] = {
             "model_list": models,
             "loaded_count": len(models),
+            "active_offline_requests": self._active_offline,
+            "max_concurrent_offline": self._max_concurrent,
         }
         if torch.cuda.is_available():
             memory["gpu_memory"] = {
@@ -80,26 +99,35 @@ class RuntimeRouter:
 
     async def acquire_engine(self, model_id: str | None = None) -> RuntimeEngineLease:
         resolved = self.resolve_model_id(model_id)
-        await self._inference_lock.acquire()
+        await self._inference_semaphore.acquire()
+        self._active_offline += 1
         try:
             engine = await run_sync(self._get_engine, resolved)
         except BaseException:
-            self._inference_lock.release()
+            self._active_offline -= 1
+            self._inference_semaphore.release()
             raise
-        return RuntimeEngineLease(engine, self._inference_lock.release)
+
+        def _release() -> None:
+            self._active_offline -= 1
+            self._inference_semaphore.release()
+
+        return RuntimeEngineLease(engine, _release)
 
     async def run_offline(self, request: OfflineASRRequest) -> ASRFullResult:
         async with await self.acquire_engine(request.model_id) as engine:
-            return await run_sync(
-                engine.transcribe_long_audio,
-                audio_path=request.audio_path,
-                hotwords=request.hotwords,
-                sample_rate=request.sample_rate,
-                enable_speaker_diarization=request.enable_speaker_diarization,
-                word_timestamps=request.word_timestamps,
-                timestamp_scale=request.timestamp_scale,
-                task_id=request.task_id,
-            )
+            kwargs: dict[str, object] = {
+                "audio_path": request.audio_path,
+                "hotwords": request.hotwords,
+                "sample_rate": request.sample_rate,
+                "enable_speaker_diarization": request.enable_speaker_diarization,
+                "word_timestamps": request.word_timestamps,
+                "timestamp_scale": request.timestamp_scale,
+                "task_id": request.task_id,
+            }
+            if request.progress_callback is not None:
+                kwargs["progress_callback"] = request.progress_callback
+            return await run_sync(engine.transcribe_long_audio, **kwargs)
 
 
 _runtime_router: RuntimeRouter | None = None

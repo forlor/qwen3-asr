@@ -33,6 +33,130 @@ class NormalizedAudio:
     timestamp_scale: float = 1.0
 
 
+def download_audio_to_temp_file(
+    url: str, max_size: Optional[int] = None, chunk_size: int = 64 * 1024
+) -> str:
+    """流式从 URL 下载音频直接写入临时文件，避免大文件常驻内存。"""
+    if not url:
+        raise InvalidParameterException("URL不能为空")
+
+    max_file_size = max_size or settings.MAX_AUDIO_SIZE
+    os.makedirs(settings.TEMP_DIR, exist_ok=True)
+    temp_path: Optional[str] = None
+
+    try:
+        with requests.get(url, timeout=30, stream=True) as response:
+            response.raise_for_status()
+
+            content_length = response.headers.get("content-length")
+            if content_length and int(content_length) > max_file_size:
+                max_size_mb = max_file_size // 1024 // 1024
+                raise InvalidMessageException(f"音频文件太大，最大支持{max_size_mb}MB")
+
+            iterator = response.iter_content(chunk_size=chunk_size)
+            first_chunk = b""
+            for chunk in iterator:
+                if chunk:
+                    first_chunk = chunk
+                    break
+
+            if not first_chunk:
+                raise InvalidMessageException("Audio data is empty")
+
+            downloaded_size = len(first_chunk)
+            if downloaded_size > max_file_size:
+                max_size_mb = max_file_size // 1024 // 1024
+                raise InvalidMessageException(f"音频文件太大，最大支持{max_size_mb}MB")
+
+            suffix = get_audio_file_suffix(audio_address=url, audio_data=first_chunk)
+            with tempfile.NamedTemporaryFile(
+                delete=False, suffix=suffix, dir=settings.TEMP_DIR
+            ) as temp_file:
+                temp_path = temp_file.name
+                temp_file.write(first_chunk)
+                for chunk in iterator:
+                    if not chunk:
+                        continue
+                    downloaded_size += len(chunk)
+                    if downloaded_size > max_file_size:
+                        max_size_mb = max_file_size // 1024 // 1024
+                        raise InvalidMessageException(
+                            f"音频文件太大，最大支持{max_size_mb}MB"
+                        )
+                    temp_file.write(chunk)
+
+            return temp_path
+    except (InvalidParameterException, InvalidMessageException):
+        if temp_path:
+            cleanup_temp_file(temp_path)
+        raise
+    except requests.RequestException as e:
+        if temp_path:
+            cleanup_temp_file(temp_path)
+        raise InvalidParameterException(f"下载音频文件失败: {str(e)}")
+    except Exception as e:
+        if temp_path:
+            cleanup_temp_file(temp_path)
+        raise DefaultServerErrorException(f"保存音频文件失败: {str(e)}")
+
+
+async def save_upload_file_to_temp_file(
+    upload_file: Any,
+    max_size: Optional[int] = None,
+    chunk_size: int = 1024 * 1024,
+    target_dir: Optional[str] = None,
+) -> tuple[str, int]:
+    """流式将 FastAPI UploadFile 分块落盘到临时文件，避免整文件读入内存。"""
+    max_file_size = max_size or settings.MAX_AUDIO_SIZE
+    dest_dir = target_dir or settings.TEMP_DIR
+    os.makedirs(dest_dir, exist_ok=True)
+    temp_path: Optional[str] = None
+    total_size = 0
+
+    try:
+        first_chunk = await upload_file.read(chunk_size)
+        if not first_chunk:
+            raise InvalidMessageException("Audio data is empty")
+
+        total_size = len(first_chunk)
+        if total_size > max_file_size:
+            raise InvalidMessageException(
+                f"Audio exceeds the {max_file_size} byte limit"
+            )
+
+        suffix = get_audio_file_suffix(
+            audio_address=getattr(upload_file, "filename", None),
+            audio_data=first_chunk,
+        )
+        with tempfile.NamedTemporaryFile(
+            delete=False, suffix=suffix, dir=dest_dir
+        ) as temp_file:
+            temp_path = temp_file.name
+            import asyncio
+
+            await asyncio.to_thread(temp_file.write, first_chunk)
+            while True:
+                chunk = await upload_file.read(chunk_size)
+                if not chunk:
+                    break
+                total_size += len(chunk)
+                if total_size > max_file_size:
+                    raise InvalidMessageException(
+                        f"Audio exceeds the {max_file_size} byte limit"
+                    )
+                await asyncio.to_thread(temp_file.write, chunk)
+
+        return temp_path, total_size
+    except InvalidMessageException:
+        if temp_path:
+            cleanup_temp_file(temp_path)
+        raise
+    except Exception as e:
+        if temp_path:
+            cleanup_temp_file(temp_path)
+        raise DefaultServerErrorException(f"保存音频文件失败: {str(e)}")
+
+
 def download_audio_from_url(url: str, max_size: Optional[int] = None) -> bytes:
     """从URL下载音频文件
 
@@ -138,7 +262,7 @@ def load_audio_file(audio_path: str, target_sr: int = 16000) -> Tuple[np.ndarray
 
 
 def get_audio_duration(audio_path: str) -> float:
-    """获取音频文件时长
+    """获取音频文件时长（优先 O(1) 读取文件头，避免整文件解码入内存）
 
     Args:
         audio_path: 音频文件路径
@@ -150,7 +274,17 @@ def get_audio_duration(audio_path: str) -> float:
         AudioProcessingException: 获取时长失败
     """
     try:
-        # Load audio and get duration
+        info = sf.info(audio_path)
+        if info.samplerate > 0 and info.frames >= 0:
+            return float(info.frames) / float(info.samplerate)
+    except Exception:
+        pass
+
+    container_duration = get_container_duration(audio_path)
+    if container_duration is not None and container_duration >= 0:
+        return container_duration
+
+    try:
         y, sr = librosa.load(audio_path, sr=None)
         duration = librosa.get_duration(y=y, sr=sr)
         return duration

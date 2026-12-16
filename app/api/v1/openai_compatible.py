@@ -607,8 +607,15 @@ async def create_transcription(
             )
             return JSONResponse(content=response_data, status_code=401)
 
+        language_hint = (
+            f"Languages: {language.strip()}"
+            if language and language.strip() and language.strip().lower() != "auto"
+            else ""
+        )
         context = "\n".join(
-            value.strip() for value in (prompt or "", hotwords or "") if value.strip()
+            value.strip()
+            for value in (language_hint, prompt or "", hotwords or "")
+            if value.strip()
         )
         if len(context) > MAX_CONTEXT_CHARACTERS:
             response_data = create_error_response(
@@ -618,9 +625,9 @@ async def create_transcription(
             return JSONResponse(content=response_data, status_code=400)
 
         transcription_service = get_offline_transcription_service()
-        audio_data = await file.read() if file is not None else None
         inference_task = await transcription_service.start_transcription(
-            audio_data=audio_data,
+            audio_data=None,
+            audio_file=file,
             filename=file.filename if file is not None else None,
             audio_address=audio_address,
             options=OfflineTranscriptionOptions(

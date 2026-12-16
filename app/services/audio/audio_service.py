@@ -10,7 +10,7 @@ from ...core.config import settings
 from ...core.exceptions import InvalidMessageException
 from ...utils.audio import (
     cleanup_temp_file,
-    download_audio_from_url,
+    download_audio_to_temp_file,
     get_audio_duration,
     get_audio_file_suffix,
     normalize_audio_for_asr,
@@ -33,30 +33,38 @@ class AudioProcessingService:
     def prepare(
         self,
         *,
-        audio_data: Optional[bytes],
+        audio_data: Optional[bytes] = None,
         audio_address: Optional[str] = None,
+        uploaded_path: Optional[str] = None,
         filename: Optional[str] = None,
         task_id: Optional[str] = None,
         sample_rate: int = 16000,
     ) -> Iterator[AudioProcessingResult]:
         task_id = task_id or "unknown"
-        # An explicitly supplied upload wins, including an invalid empty upload.
-        if audio_data is None and audio_address:
-            audio_data = download_audio_from_url(audio_address)
-            filename = audio_address
-        if not audio_data:
-            raise InvalidMessageException("Audio data is empty", task_id)
-        if len(audio_data) > settings.MAX_AUDIO_SIZE:
-            raise InvalidMessageException(
-                f"Audio exceeds the {settings.MAX_AUDIO_SIZE} byte limit", task_id
-            )
-
         with ExitStack() as files:
-            suffix = get_audio_file_suffix(
-                audio_address=filename, audio_data=audio_data
-            )
-            original_path = save_audio_to_temp_file(audio_data, suffix)
-            files.callback(cleanup_temp_file, original_path)
+            original_path: Optional[str] = None
+            if uploaded_path is not None:
+                original_path = uploaded_path
+                files.callback(cleanup_temp_file, original_path)
+            elif audio_data is not None:
+                if not audio_data:
+                    raise InvalidMessageException("Audio data is empty", task_id)
+                if len(audio_data) > settings.MAX_AUDIO_SIZE:
+                    raise InvalidMessageException(
+                        f"Audio exceeds the {settings.MAX_AUDIO_SIZE} byte limit",
+                        task_id,
+                    )
+                suffix = get_audio_file_suffix(
+                    audio_address=filename, audio_data=audio_data
+                )
+                original_path = save_audio_to_temp_file(audio_data, suffix)
+                files.callback(cleanup_temp_file, original_path)
+            elif audio_address:
+                original_path = download_audio_to_temp_file(audio_address)
+                files.callback(cleanup_temp_file, original_path)
+            else:
+                raise InvalidMessageException("Audio data is empty", task_id)
+
             normalized = normalize_audio_for_asr(original_path, sample_rate)
             if normalized.path != original_path:
                 files.callback(cleanup_temp_file, normalized.path)

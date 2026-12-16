@@ -156,7 +156,7 @@ class OfflineLifecycleTests(unittest.IsolatedAsyncioTestCase):
         for patcher in patches:
             patcher.start()
             self.addCleanup(patcher.stop)
-        router = RuntimeRouter()
+        router = RuntimeRouter(max_concurrent=1)
         for patcher in [
             patch.object(router, "resolve_model_id", return_value="confucius4-r2t2"),
             patch.object(
@@ -184,7 +184,7 @@ class OfflineLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_success_upload_priority_and_timestamp_scale(self) -> None:
         with patch(
-            "app.services.audio.audio_service.download_audio_from_url"
+            "app.services.audio.audio_service.download_audio_to_temp_file"
         ) as download:
             task = await self.start(audio_address="https://example.test/audio.wav")
             result = await task
@@ -198,9 +198,11 @@ class OfflineLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assert_cleaned_once()
 
     async def test_url_preparation(self) -> None:
+        downloaded = Path(self.directory.name) / "downloaded.wav"
+        downloaded.write_bytes(b"audio")
         with patch(
-            "app.services.audio.audio_service.download_audio_from_url",
-            return_value=b"audio",
+            "app.services.audio.audio_service.download_audio_to_temp_file",
+            return_value=str(downloaded),
         ) as download:
             task = await self.service.start_transcription(
                 audio_data=None,
@@ -236,7 +238,7 @@ class OfflineLifecycleTests(unittest.IsolatedAsyncioTestCase):
         from app.core.exceptions import InvalidMessageException
 
         with patch(
-            "app.services.audio.audio_service.download_audio_from_url"
+            "app.services.audio.audio_service.download_audio_to_temp_file"
         ) as download:
             with self.assertRaises(InvalidMessageException):
                 await self.service.start_transcription(

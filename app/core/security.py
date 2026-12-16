@@ -4,6 +4,7 @@
 包含鉴权、token验证等安全功能
 """
 
+import hmac
 from typing import Optional
 from fastapi import Request
 from .config import settings
@@ -52,6 +53,39 @@ def mask_sensitive_data(
     return f"{prefix}{mask}{suffix}"
 
 
+def get_configured_api_keys(expected_token: Optional[str] = None) -> dict[str, str]:
+    """返回所有有效 token -> tenant_id 映射（兼容单一 API_KEY 与多租户 API_KEYS）。"""
+    if expected_token is not None:
+        normalized = normalize_token(expected_token)
+        return {normalized: "default"} if normalized else {}
+    mapping: dict[str, str] = {}
+    if getattr(settings, "API_KEYS", None):
+        for token, tenant in settings.API_KEYS.items():
+            norm = normalize_token(token)
+            if norm:
+                mapping[norm] = tenant
+    single = normalize_token(settings.API_KEY)
+    if single:
+        mapping.setdefault(single, "default")
+    return mapping
+
+
+def resolve_tenant(
+    token: Optional[str], expected_token: Optional[str] = None
+) -> Optional[str]:
+    """根据 token 解析对应租户标识；无鉴权配置时返回 'anonymous'，校验失败返回 None。"""
+    configured = get_configured_api_keys(expected_token)
+    if not configured:
+        return "anonymous"
+    normalized_token = normalize_token(token)
+    if not normalized_token or len(normalized_token) < 10:
+        return None
+    for valid_token, tenant in configured.items():
+        if hmac.compare_digest(normalized_token, valid_token):
+            return tenant
+    return None
+
+
 def validate_token_value(token: Optional[str], expected_token: Optional[str] = None) -> bool:
     """验证访问令牌
 
@@ -62,23 +96,7 @@ def validate_token_value(token: Optional[str], expected_token: Optional[str] = N
     Returns:
         bool: 验证结果
     """
-    normalized_expected_token = get_expected_api_key(expected_token)
-    if not normalized_expected_token:
-        return True
-
-    normalized_token = normalize_token(token)
-    if not normalized_token:
-        return False
-
-    # 简单的token格式验证（长度检查）
-    if len(normalized_token) < 10:
-        return False
-
-    # 验证token是否匹配
-    if normalized_token != normalized_expected_token:
-        return False
-
-    return True
+    return resolve_tenant(token, expected_token) is not None
 
 
 def extract_bearer_token(request: Request) -> Optional[str]:
@@ -106,16 +124,16 @@ def _validate_resolved_token(
     expected_token: Optional[str] = None,
 ) -> tuple[bool, str]:
     """统一 token 校验逻辑。"""
-    expected = get_expected_api_key(expected_token)
+    configured = get_configured_api_keys(expected_token)
     normalized_token = normalize_token(token)
 
-    if not expected:
+    if not configured:
         return True, normalized_token or AUTH_OPTIONAL_PLACEHOLDER
 
     if not normalized_token:
         return False, missing_message
 
-    if not validate_token_value(normalized_token, expected):
+    if not validate_token_value(normalized_token, expected_token):
         masked_token = mask_sensitive_data(normalized_token)
         return False, f"Gateway:ACCESS_DENIED:The token '{masked_token}' is invalid!"
 

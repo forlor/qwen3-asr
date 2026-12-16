@@ -260,7 +260,7 @@ class OpenAIRealtimeTest(unittest.TestCase):
             for data in (
                 {"type": "realtime"},
                 {"audio": {"input": {"format": {"rate": 48000}}}},
-                {"audio": {"input": {"turn_detection": {"type": "server_vad"}}}},
+                {"audio": {"input": {"turn_detection": {"type": "unsupported_vad"}}}},
                 {"audio": {"input": {"transcription": {"prompt": "x" * 2049}}}},
                 {"input_audio_format": "g711_ulaw"},
             ):
