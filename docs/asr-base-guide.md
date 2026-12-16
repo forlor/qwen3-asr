@@ -57,7 +57,7 @@ flowchart TB
 | `ALIGNMENT_MODE` | `uniform` | `uniform`：仅段级时间戳（不加载 ForcedAligner，省 3.6GB）；`forced`：精准词级时间戳 |
 | `R2T2_MAX_SESSIONS` | `10` | 实时流式最大同时连接数（超限返回 `capacity_exceeded` 保护服务） |
 | `R2T2_CHUNK_SECONDS` | `0.64` | 实时解码步长（秒，范围 `0.08–2`）。追求更低首字延迟可降为 `0.32`（A5000 建议对应把 `R2T2_MAX_SESSIONS` 调到 `5~6`） |
-| `REALTIME_VAD_MODE` | `auto` | `auto`（检测到 `silero_vad.jit` 自动启用 Silero，否则降级 RMS）/ `silero` / `rms` |
+| `REALTIME_VAD_MODE` | `silero` | `silero`（强制启用 Silero 神经抗噪 VAD，缺权重直接报错不静默降级）/ `auto` / `rms` |
 | `REALTIME_VAD_MODEL_PATH` | `./models/vad/silero_vad.jit` | Silero VAD 权重路径（对应宿主机 `/opt/models/qwen3-asr/vad/silero_vad.jit`） |
 | `REALTIME_VAD_THRESHOLD` | `0.5` | 神经 VAD 人声置信度阈值（`0.05–0.95`） |
 | `REALTIME_VAD_MIN_SILENCE_MS` | `320` | 判定停顿断句的静音时长（毫秒） |
