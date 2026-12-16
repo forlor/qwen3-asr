@@ -123,6 +123,7 @@ For OpenAI clients, connect to `/v1/realtime?intent=transcription` and send Base
 
 ## Documentation
 
+- [ASR 底座使用与运维文档](docs/asr-base-guide.md): 离线异步队列/Webhook、CUDA 12.9 & 离线部署、24G 显存预算模拟、实时神经 VAD、监控指标与压测基准
 - [Deployment](docs/deployment.md): configuration, offline setup, native CPU, limits
 - [Realtime protocol](docs/realtime.md)
 - [OpenAI Realtime transcription](docs/openai-realtime.md)
