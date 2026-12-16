@@ -84,6 +84,10 @@ class AsyncJobManager:
         self.store = SQLiteJobStore(self.db_path)
         self._wakeup = asyncio.Event()
         self._workers: list[asyncio.Task[None]] = []
+        self._webhook_queue: asyncio.Queue[tuple[JobRecord, Any]] = asyncio.Queue(
+            maxsize=1000
+        )
+        self._webhook_workers: list[asyncio.Task[None]] = []
         self._cleanup_task: Optional[asyncio.Task[None]] = None
         self._active_tasks: dict[str, asyncio.Task[Any]] = {}
         self._running = False
@@ -93,6 +97,7 @@ class AsyncJobManager:
             return
         self._running = True
         self._wakeup = asyncio.Event()
+        self._webhook_queue = asyncio.Queue(maxsize=1000)
         interrupted = self.store.recover_interrupted_jobs()
         for record in interrupted:
             if record.input_path:
@@ -106,14 +111,21 @@ class AsyncJobManager:
             asyncio.create_task(self._worker_loop(idx), name=f"asr-job-worker-{idx}")
             for idx in range(self.max_workers)
         ]
+        self._webhook_workers = [
+            asyncio.create_task(
+                self._webhook_loop(idx), name=f"asr-webhook-worker-{idx}"
+            )
+            for idx in range(2)
+        ]
         self._cleanup_task = asyncio.create_task(
             self._cleanup_loop(), name="asr-job-cleanup"
         )
         # Wake workers in case queued jobs survived restart.
         self._wakeup.set()
         logger.info(
-            "AsyncJobManager started: workers=%d, retention_hours=%.1f, max_completed=%d",
+            "AsyncJobManager started: workers=%d, webhook_workers=%d, retention_hours=%.1f, max_completed=%d",
             self.max_workers,
+            len(self._webhook_workers),
             self.retention_hours,
             self.max_completed_records,
         )
@@ -123,7 +135,7 @@ class AsyncJobManager:
             self._running = False
             for task in list(self._active_tasks.values()):
                 task.cancel()
-            tasks = [*self._workers]
+            tasks = [*self._workers, *self._webhook_workers]
             if self._cleanup_task is not None:
                 tasks.append(self._cleanup_task)
             for task in tasks:
@@ -131,6 +143,7 @@ class AsyncJobManager:
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
             self._workers.clear()
+            self._webhook_workers.clear()
             self._cleanup_task = None
             self._active_tasks.clear()
             logger.info("AsyncJobManager stopped")
@@ -354,7 +367,7 @@ class AsyncJobManager:
                 job_id, result_path=result_path, duration_sec=asr_result.duration
             )
             if completed_record and completed_record.webhook_url:
-                await self._deliver_webhook(completed_record, payload=payload)
+                self._enqueue_webhook(completed_record, payload=payload)
         except asyncio.CancelledError:
             latest = self.store.get_job(job_id)
             if latest and latest.status != "cancelled":
@@ -365,11 +378,36 @@ class AsyncJobManager:
             logger.exception("Async ASR job %s failed", job_id)
             failed_record = self.store.fail_job(job_id, str(exc))
             if failed_record and failed_record.webhook_url:
-                await self._deliver_webhook(failed_record, payload=None)
+                self._enqueue_webhook(failed_record, payload=None)
         finally:
             self._active_tasks.pop(job_id, None)
             if job.input_path and os.path.exists(job.input_path):
                 cleanup_temp_file(job.input_path)
+
+    def _enqueue_webhook(self, record: JobRecord, *, payload: Any) -> None:
+        """Enqueue webhook delivery asynchronously so ASR workers never block on callbacks."""
+        try:
+            self._webhook_queue.put_nowait((record, payload))
+        except asyncio.QueueFull:
+            logger.warning(
+                "Webhook queue is full; dropping callback for job %s", record.job_id
+            )
+            self.store.update_webhook_status(record.job_id, "failed")
+
+    async def _webhook_loop(self, worker_id: int) -> None:
+        while self._running:
+            try:
+                record, payload = await self._webhook_queue.get()
+                try:
+                    await self._deliver_webhook(record, payload=payload)
+                finally:
+                    self._webhook_queue.task_done()
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logger.exception(
+                    "Webhook worker %d encountered an unexpected error", worker_id
+                )
 
     async def _deliver_webhook(
         self, record: JobRecord, *, payload: Any

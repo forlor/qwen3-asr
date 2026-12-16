@@ -73,8 +73,8 @@ class Settings:
     JOB_DB_PATH: str = str(BASE_DIR / "data" / "asr_jobs.db")
     JOB_STORAGE_DIR: str = str(BASE_DIR / "data" / "job_files")
     JOB_MAX_WORKERS: int = 1 if sys.platform == "darwin" else 2
-    JOB_RETENTION_HOURS: float = 24.0
-    JOB_MAX_COMPLETED_RECORDS: int = 5000
+    JOB_RETENTION_HOURS: float = 168.0  # 默认保留 7 天（168 小时）
+    JOB_MAX_COMPLETED_RECORDS: int = 1000000
     JOB_CLEANUP_INTERVAL_SECONDS: int = 300
     JOB_WEBHOOK_TIMEOUT_SECONDS: float = 10.0
     JOB_WEBHOOK_SECRET: str = ""

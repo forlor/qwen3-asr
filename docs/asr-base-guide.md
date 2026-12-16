@@ -33,7 +33,7 @@ flowchart TB
 
 1. **离线大文件零内存爆炸**：同步与异步接口的文件上传、URL 下载均改为分块异步流式落盘；时长读取改为 `soundfile.info` O(1) 读头；长音频切分改用 `SoundFile` 按帧流式切块，任务结束（成功/失败/取消）自动立即删除全部临时音频。
 2. **细粒度并发控制**：拆分原全局离线大锁，引入 `OFFLINE_MAX_CONCURRENT_REQUESTS` 信号量与 R2T2 共享段级信号量，避免多离线请求冲突报 503；支持 `OFFLINE_NO_DIARIZATION_SEGMENTER=vad` 在关闭说话人分离时跳过 Nemotron 提速；离线 `language` 参数透传给模型。
-3. **内置 SQLite 异步任务队列 + 定时防膨胀清理**：提供 `POST/GET/DELETE /v1/asr/jobs`，支持阶段百分比进度、Webhook 回调（HMAC-SHA256 签名 + 3 次指数退避重试）、重启中断任务回收，以及按留存时长 + 最大记录数双策略定时清理并压缩 WAL。
+3. **内置 SQLite 异步任务队列 + 独立异步 Webhook 推送**：提供 `POST/GET/DELETE /v1/asr/jobs`，支持阶段百分比进度、**独立后台 Webhook 异步推送队列**（不阻塞下一个 ASR 转写任务，HMAC-SHA256 签名 + 3 次指数退避重试）、重启中断任务回收，以及按留存 7 天（168 小时）+ 100 万条硬上限双策略定时清理并压缩 WAL。
 4. **实时语音增强**：支持 Silero 神经 VAD 断句、OpenAI Realtime `server_vad` 自动提交、说话人推理异步队列解耦、R2T2 语种头 `language` 透传、滚动窗口说话人缓存与不限 1 小时单连接时长。
 5. **24GB 显存精确模拟 & CUDA 12.9 支持**：新增 `GPU_VRAM_BUDGET_GB=24`（在 48GB L20 开发机上自动缩放 vLLM 并硬限 PyTorch 显存，1:1 模拟 24GB A5000）；新增 `Dockerfile.gpu.cu129` 适配 CUDA 12.9 宿主机驱动。
 6. **可观测性与治理**：提供 Prometheus `GET /metrics`、`GET /v1/status`、全链路 `X-Request-ID` 追踪与多租户 `API_KEYS` 鉴权。
@@ -67,8 +67,8 @@ flowchart TB
 | `JOB_DB_PATH` | `./data/asr_jobs.db` | SQLite 异步任务数据库路径（持久化在宿主机 `./data`） |
 | `JOB_STORAGE_DIR` | `./data/job_files` | 异步任务排队输入与结果文件存储目录 |
 | `JOB_MAX_WORKERS` | `1` | 异步任务后台消费 Worker 数量 |
-| `JOB_RETENTION_HOURS` | `24` | 已完成/失败/取消任务及结果文件保留小时数，到期自动清理 |
-| `JOB_MAX_COMPLETED_RECORDS` | `5000` | SQLite 终态记录最大保留条数，超量自动清理并压缩 WAL |
+| `JOB_RETENTION_HOURS` | `168` | 已完成/失败/取消任务及结果文件保留小时数（默认 1 周 = 168 小时），到期自动清理 |
+| `JOB_MAX_COMPLETED_RECORDS` | `1000000` | SQLite 终态记录最大保留条数（默认 100 万条），超量自动清理并压缩 WAL |
 | `JOB_CLEANUP_INTERVAL_SECONDS` | `300` | 定时清理巡检间隔（秒） |
 | `JOB_WEBHOOK_TIMEOUT_SECONDS` | `10` | Webhook 回调超时（秒） |
 | `JOB_WEBHOOK_SECRET` | 空 | 可选 HMAC-SHA256 回调签名密钥 |

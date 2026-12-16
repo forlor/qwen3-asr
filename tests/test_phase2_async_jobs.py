@@ -224,6 +224,78 @@ class Phase2AsyncJobsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cleanup_resp.status_code, 200)
             self.assertIn("deleted_jobs", cleanup_resp.json())
 
+    async def test_slow_webhook_does_not_block_next_asr_job(self) -> None:
+        """With max_workers=1, a slow/hanging webhook on job 1 must NOT delay job 2."""
+        import threading
+
+        single_worker_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(single_worker_dir.cleanup)
+        mgr = AsyncJobManager(
+            db_path=str(Path(single_worker_dir.name) / "single.db"),
+            storage_dir=str(Path(single_worker_dir.name) / "files"),
+            max_workers=1,
+            retention_hours=168.0,
+            max_completed_records=1000000,
+        )
+        webhook_started = threading.Event()
+        release_webhook = threading.Event()
+
+        def slow_post(url, data, headers, timeout):
+            webhook_started.set()
+            release_webhook.wait(5.0)
+            resp = Mock()
+            resp.raise_for_status = Mock()
+            return resp
+
+        async def fast_start_transcription(**kwargs):
+            async def run():
+                return ASRFullResult("ok", [ASRSegmentResult("ok", 0.0, 1.0)], 1.0)
+
+            return asyncio.create_task(run())
+
+        fake_service = SimpleNamespace(
+            start_transcription=AsyncMock(side_effect=fast_start_transcription)
+        )
+        try:
+            with (
+                patch(
+                    "app.services.jobs.manager.get_offline_transcription_service",
+                    return_value=fake_service,
+                ),
+                patch("app.services.jobs.manager.requests.post", side_effect=slow_post),
+            ):
+                await mgr.start()
+                j1 = await mgr.submit_job(
+                    audio_address="https://example.test/1.wav",
+                    webhook_url="https://slow.example.test/cb",
+                )
+                j2 = await mgr.submit_job(
+                    audio_address="https://example.test/2.wav",
+                )
+                # Wait for job 1's webhook to start blocking, and assert job 2 finishes WHILE job 1's webhook is still blocked!
+                for _ in range(100):
+                    r2 = mgr.get_job(j2.job_id)
+                    if r2 and r2.status == "completed":
+                        break
+                    await asyncio.sleep(0.02)
+                r1 = mgr.get_job(j1.job_id)
+                r2 = mgr.get_job(j2.job_id)
+                assert r1 is not None and r2 is not None
+                self.assertEqual(r1.status, "completed")
+                self.assertEqual(r2.status, "completed")
+                self.assertEqual(r1.webhook_status, "pending")  # Still blocked in webhook worker!
+
+                release_webhook.set()
+                for _ in range(100):
+                    r1 = mgr.get_job(j1.job_id)
+                    if r1 and r1.webhook_status == "delivered":
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertEqual(mgr.get_job(j1.job_id).webhook_status, "delivered")
+        finally:
+            release_webhook.set()
+            await mgr.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
