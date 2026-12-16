@@ -19,5 +19,5 @@ services:
       - path: .env
         required: false
     volumes:
-      - ./models:/app/models
+      - ${ASR_MODELS_DIR:-/opt/models/qwen3-asr}:/app/models
       - ./data:/app/data
