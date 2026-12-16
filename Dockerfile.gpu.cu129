@@ -58,6 +58,20 @@ RUN python -c "import torch, torchaudio, transformers, vllm; \
     from vllm.transformers_utils.processors.qwen3_asr import Qwen3ASRProcessor; \
     print('Verified cu129 stack:', torch.__version__, 'CUDA', torch.version.cuda, 'vLLM', vllm.__version__)"
 
+# 3) Ensure torchcodec uses the cu129 wheel (PyPI torchcodec links against libnvrtc.so.13)
+#    and verify full vLLM multimodal audio + AsyncLLM imports at build time.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --python /opt/venv/bin/python \
+        --index-strategy unsafe-best-match \
+        --extra-index-url https://download.pytorch.org/whl/cu129 \
+        --force-reinstall --no-deps \
+        "torchcodec==0.16.0+cu129" \
+    && python -c "from vllm import SamplingParams; \
+        from vllm.engine.arg_utils import AsyncEngineArgs; \
+        from vllm.v1.engine.async_llm import AsyncLLM; \
+        from torchcodec.decoders import AudioDecoder; \
+        print('Verified cu129 torchcodec & vLLM AsyncLLM imports')"
+
 COPY app /app/app
 COPY deploy /app/deploy
 COPY start.py /app/start.py
