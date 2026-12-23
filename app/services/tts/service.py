@@ -21,6 +21,21 @@ logger = logging.getLogger(__name__)
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？.!?\n;；])")
 
 
+def _hard_split_clause(text: str, max_chars: int) -> list[str]:
+    """Break a punctuation-free span > max_chars, preferring whitespace boundaries."""
+    pieces: list[str] = []
+    remaining = text.strip()
+    while len(remaining) > max_chars:
+        cut = remaining.rfind(" ", 0, max_chars + 1)
+        if cut < max_chars // 2:
+            cut = max_chars
+        pieces.append(remaining[:cut].strip())
+        remaining = remaining[cut:].strip()
+    if remaining:
+        pieces.append(remaining)
+    return pieces
+
+
 def split_tts_sentences(text: str, max_chars: int = 120) -> list[str]:
     """Split long input text into natural chunks so TTS streaming starts fast."""
     cleaned = (text or "").strip()
@@ -34,10 +49,16 @@ def split_tts_sentences(text: str, max_chars: int = 120) -> list[str]:
             if current:
                 chunks.append(current)
                 current = ""
-            # Further break overly long clauses on commas.
+            # Further break overly long clauses on commas, then hard-split if still too long.
             sub_parts = [s.strip() for s in re.split(r"(?<=[，,])", part) if s.strip()]
             buf = ""
             for sub in sub_parts:
+                if len(sub) > max_chars:
+                    if buf:
+                        chunks.append(buf)
+                        buf = ""
+                    chunks.extend(_hard_split_clause(sub, max_chars))
+                    continue
                 if len(buf) + len(sub) > max_chars and buf:
                     chunks.append(buf)
                     buf = sub
@@ -133,6 +154,11 @@ class TTSService:
 
     async def health(self) -> dict[str, object]:
         return await self._client.health()
+
+    async def aclose(self) -> None:
+        close_fn = getattr(self._client, "aclose", None)
+        if callable(close_fn):
+            await close_fn()
 
     async def stream_pcm(
         self,

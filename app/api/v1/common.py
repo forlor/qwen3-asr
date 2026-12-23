@@ -1,0 +1,84 @@
+# -*- coding: utf-8 -*-
+"""Shared validation, auth, and audio helper functions for v1 API routers."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from typing import Any, Optional
+
+from fastapi.responses import JSONResponse
+
+from app.core.exceptions import create_error_response
+from app.services.realtime.protocol import MAX_CONTEXT_CHARACTERS
+
+
+def auth_error_response() -> JSONResponse:
+    return JSONResponse(
+        content=create_error_response(
+            error_code="AUTHENTICATION_FAILED",
+            message="Invalid authentication",
+        ),
+        status_code=401,
+    )
+
+
+def invalid_param_response(message: str) -> JSONResponse:
+    return JSONResponse(
+        content=create_error_response(
+            error_code="INVALID_PARAMETER",
+            message=message,
+        ),
+        status_code=400,
+    )
+
+
+def build_asr_context(
+    language: Optional[str], prompt: Optional[str], hotwords: Optional[str]
+) -> tuple[str, Optional[JSONResponse]]:
+    """Build combined ASR context string and validate MAX_CONTEXT_CHARACTERS."""
+    language_hint = (
+        f"Languages: {language.strip()}"
+        if language and language.strip() and language.strip().lower() != "auto"
+        else ""
+    )
+    context = "\n".join(
+        value.strip()
+        for value in (language_hint, prompt or "", hotwords or "")
+        if value.strip()
+    )
+    if len(context) > MAX_CONTEXT_CHARACTERS:
+        return "", invalid_param_response(
+            f"Combined prompt and hotwords exceed {MAX_CONTEXT_CHARACTERS} characters"
+        )
+    return context, None
+
+
+def validate_webhook_url(webhook_url: Optional[str]) -> Optional[JSONResponse]:
+    if webhook_url and not webhook_url.startswith(("http://", "https://")):
+        return invalid_param_response("webhook_url must start with http:// or https://")
+    return None
+
+
+def parse_json_dict(raw: Optional[str], *, field_name: str = "metadata") -> dict[str, Any]:
+    if not raw or not raw.strip():
+        return {}
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{field_name} must be a JSON object")
+    return parsed
+
+
+def prepare_prompt_wav_24k(src_path: str) -> str:
+    """Decode any uploaded prompt audio to a clean 24kHz mono PCM16 WAV for CosyVoice3."""
+    import librosa
+    import soundfile as sf
+
+    audio, _ = librosa.load(src_path, sr=24000, mono=True)
+    with tempfile.NamedTemporaryFile(
+        delete=False, suffix=".wav", dir=os.path.dirname(src_path) or None
+    ) as tmp:
+        out_path = tmp.name
+    sf.write(out_path, audio, 24000, subtype="PCM_16")
+    return out_path

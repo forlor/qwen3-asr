@@ -92,6 +92,18 @@ async def lifespan(app: FastAPI):
             get_voice_service().close()
         except Exception:
             pass
+        try:
+            from .services.translation import get_translation_service
+
+            await get_translation_service().aclose()
+        except Exception:
+            pass
+        try:
+            from .services.tts import get_tts_service
+
+            await get_tts_service().aclose()
+        except Exception:
+            pass
         shutdown_executor()
 
         get_runtime_router().close()

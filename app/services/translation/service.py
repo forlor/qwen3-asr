@@ -131,6 +131,11 @@ class TranslationService:
                 max_tokens=max_tokens,
             )
 
+    async def aclose(self) -> None:
+        close_fn = getattr(self._provider, "aclose", None)
+        if callable(close_fn):
+            await close_fn()
+
 
 _translation_service: Optional[TranslationService] = None
 

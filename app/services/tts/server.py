@@ -120,13 +120,28 @@ class CosyVoice3Engine:
             self.sample_rate,
         )
 
-    def synthesize_pcm_chunks(self, req: SynthesizeRequest) -> Iterator[bytes]:
+    def synthesize_pcm_chunks(
+        self,
+        req: SynthesizeRequest,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Iterator[bytes]:
         if not self.ready or self._model is None:
             raise RuntimeError("CosyVoice3 engine is not loaded")
         if not os.path.isfile(req.prompt_wav_path):
             raise FileNotFoundError(f"Prompt audio not found: {req.prompt_wav_path}")
 
-        with self._lock:
+        from contextlib import nullcontext
+
+        try:
+            import torch
+
+            ctx = torch.inference_mode()
+        except Exception:
+            ctx = nullcontext()
+
+        with self._lock, ctx:
+            if cancel_event is not None and cancel_event.is_set():
+                return
             instruct = _format_cosyvoice3_instruct(req.instruct)
             if instruct:
                 # Clone timbre from prompt_wav_path + control emotion/intonation/dialect via instruct!
@@ -148,6 +163,8 @@ class CosyVoice3Engine:
                 )
 
             for item in generator:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
                 speech = item["tts_speech"] if isinstance(item, dict) else item
                 pcm = _tensor_to_pcm16_bytes(speech)
                 if pcm:
@@ -234,18 +251,43 @@ def create_app(engine_factory=None) -> FastAPI:
                 queue: asyncio.Queue[bytes | Exception | None] = asyncio.Queue(
                     maxsize=16
                 )
+                cancel_event = threading.Event()
                 loop = asyncio.get_running_loop()
+
+                async def _put_or_cancel(item: bytes | Exception | None) -> bool:
+                    while not cancel_event.is_set():
+                        try:
+                            await asyncio.wait_for(queue.put(item), timeout=0.1)
+                            return True
+                        except asyncio.TimeoutError:
+                            continue
+                    return False
 
                 def _producer() -> None:
                     try:
-                        for chunk in engine.synthesize_pcm_chunks(body):
-                            asyncio.run_coroutine_threadsafe(
-                                queue.put(chunk), loop
+                        # Support custom mock engines whose synthesize_pcm_chunks takes 1 or 2 args.
+                        try:
+                            chunks = engine.synthesize_pcm_chunks(body, cancel_event)
+                        except TypeError:
+                            chunks = engine.synthesize_pcm_chunks(body)
+                        for chunk in chunks:
+                            if cancel_event.is_set():
+                                break
+                            ok = asyncio.run_coroutine_threadsafe(
+                                _put_or_cancel(chunk), loop
                             ).result()
+                            if not ok:
+                                break
                     except Exception as exc:
-                        asyncio.run_coroutine_threadsafe(queue.put(exc), loop).result()
+                        if not cancel_event.is_set():
+                            asyncio.run_coroutine_threadsafe(
+                                _put_or_cancel(exc), loop
+                            ).result()
                     finally:
-                        asyncio.run_coroutine_threadsafe(queue.put(None), loop).result()
+                        if not cancel_event.is_set():
+                            asyncio.run_coroutine_threadsafe(
+                                _put_or_cancel(None), loop
+                            ).result()
 
                 worker = asyncio.create_task(asyncio.to_thread(_producer))
                 try:
@@ -257,6 +299,12 @@ def create_app(engine_factory=None) -> FastAPI:
                             raise item
                         yield item
                 finally:
+                    cancel_event.set()
+                    while not queue.empty():
+                        try:
+                            queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
                     await worker
 
         return StreamingResponse(

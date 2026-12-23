@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """API v1版本路由"""
 
+import time
 from fastapi import APIRouter, Request
 from fastapi.responses import PlainTextResponse
 
@@ -106,6 +107,24 @@ async def metrics(request: Request):
     )
 
 
+_TTS_HEALTH_CACHE: tuple[float, dict[str, object]] = (0.0, {"ready": False, "configured": False})
+_TTS_HEALTH_TTL_SEC = 2.0
+
+
+async def _cached_tts_health() -> dict[str, object]:
+    global _TTS_HEALTH_CACHE
+    tts_svc = get_tts_service()
+    if not (settings.ENABLE_TTS or tts_svc.is_configured):
+        return {"ready": False, "configured": False}
+    now = time.monotonic()
+    cached_at, cached_val = _TTS_HEALTH_CACHE
+    if (now - cached_at) < _TTS_HEALTH_TTL_SEC:
+        return cached_val
+    fresh = await tts_svc.health()
+    _TTS_HEALTH_CACHE = (now, fresh)
+    return fresh
+
+
 @api_router.get("/v1/status", summary="底座运行状态总览")
 async def service_status(request: Request):
     result, content = validate_token(request)
@@ -113,8 +132,7 @@ async def service_status(request: Request):
         raise AuthenticationException(content, "status")
     runtime_router = get_runtime_router()
     mem = runtime_router.get_memory_usage()
-    tts_svc = get_tts_service()
-    tts_health = await tts_svc.health() if (settings.ENABLE_TTS or tts_svc.is_configured) else {"ready": False, "configured": False}
+    tts_health = await _cached_tts_health()
     try:
         voices_count = get_voice_service().count_voices()
     except Exception:

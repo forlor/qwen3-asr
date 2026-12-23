@@ -235,7 +235,6 @@ async def handle_stream(websocket: WebSocket):
                 nonlocal speaker_end_queued, first_token_recorded
                 start_ms, spoken = 0, False
                 asr_buffers: dict[int, str] = {}
-                asr_tts_emitted: set[int] = set()
                 while True:
                     event = await receive_event(upstream)
                     if not first_token_recorded and event.get("delta"):
@@ -245,7 +244,7 @@ async def handle_stream(websocket: WebSocket):
                         )
                     delta = str(event.get("delta") or "")
                     utt_idx = int(event.get("utterance", 0))
-                    if delta:
+                    if delta and tts_bridge is not None and not tts_feed_from_translation:
                         asr_buffers[utt_idx] = asr_buffers.get(utt_idx, "") + delta
                     spoken = spoken or bool(delta.strip())
                     if event["utterance_end"]:
@@ -253,14 +252,9 @@ async def handle_stream(websocket: WebSocket):
                             speakers.utterance(
                                 utt_idx, start_ms, event["audio_ms"]
                             )
-                        if (
-                            tts_bridge is not None
-                            and not tts_feed_from_translation
-                            and utt_idx not in asr_tts_emitted
-                        ):
-                            utt_text = asr_buffers.get(utt_idx, "").strip()
+                        if tts_bridge is not None and not tts_feed_from_translation:
+                            utt_text = asr_buffers.pop(utt_idx, "").strip()
                             if utt_text:
-                                asr_tts_emitted.add(utt_idx)
                                 await asyncio.wait_for(
                                     tts_queue.put((utt_idx, utt_text)), 10
                                 )
@@ -276,10 +270,9 @@ async def handle_stream(websocket: WebSocket):
                             await asyncio.wait_for(translation_done.wait(), 30)
                         if tts_bridge is not None:
                             if not tts_feed_from_translation:
-                                for idx, buf_text in sorted(asr_buffers.items()):
-                                    cleaned = buf_text.strip()
-                                    if cleaned and idx not in asr_tts_emitted:
-                                        asr_tts_emitted.add(idx)
+                                for idx in sorted(list(asr_buffers.keys())):
+                                    cleaned = asr_buffers.pop(idx, "").strip()
+                                    if cleaned:
                                         await asyncio.wait_for(
                                             tts_queue.put((idx, cleaned)), 10
                                         )

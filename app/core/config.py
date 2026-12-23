@@ -99,6 +99,7 @@ class Settings:
     TTS_MAX_CONCURRENT_REQUESTS: int = 2
 
     # 音色库与双人谈话音色提取配置
+    VOICE_DB_PATH: str = str(BASE_DIR / "data" / "voices.db")
     VOICE_STORAGE_DIR: str = str(BASE_DIR / "data" / "voices")
     VOICE_EXTRACT_AUTO_REGISTER_THRESHOLD: float = 0.85
     VOICE_EXTRACT_STAGING_TTL_HOURS: float = 24.0
@@ -332,6 +333,9 @@ class Settings:
             raise ValueError("TTS_MAX_CONCURRENT_REQUESTS must be between 1 and 16")
 
         # 音色库配置
+        self.VOICE_DB_PATH = os.path.expanduser(
+            os.getenv("VOICE_DB_PATH", self.VOICE_DB_PATH)
+        )
         self.VOICE_STORAGE_DIR = os.path.expanduser(
             os.getenv("VOICE_STORAGE_DIR", self.VOICE_STORAGE_DIR)
         )

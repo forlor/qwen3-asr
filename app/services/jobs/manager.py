@@ -257,12 +257,21 @@ class AsyncJobManager:
 
         if record.status in ("queued", "processing"):
             input_path = record.input_path
+            pipeline_cfg = record.options.get("pipeline")
+            prompt_path = (
+                str(pipeline_cfg.get("tts_prompt_wav_path"))
+                if isinstance(pipeline_cfg, dict) and pipeline_cfg.get("tts_prompt_wav_path")
+                else None
+            )
             updated = self.store.mark_cancelled(job_id)
             running_task = self._active_tasks.get(job_id)
             if running_task is not None and not running_task.done():
                 running_task.cancel()
-            if input_path and running_task is None:
-                cleanup_temp_file(input_path)
+            if running_task is None:
+                if input_path:
+                    cleanup_temp_file(input_path)
+                if prompt_path:
+                    cleanup_temp_file(prompt_path)
             return {
                 "job_id": job_id,
                 "action": "cancelled",
@@ -377,6 +386,7 @@ class AsyncJobManager:
             if isinstance(pipeline_cfg, dict) and pipeline_cfg.get("tts_prompt_wav_path")
             else None
         )
+        normalized_prompt_wav: Optional[str] = None
         try:
             asr_started = time.perf_counter()
             inference_task = await transcription_service.start_transcription(
@@ -405,6 +415,7 @@ class AsyncJobManager:
                 return
 
             if isinstance(pipeline_cfg, dict):
+                from app.api.v1.common import prepare_prompt_wav_24k
                 from app.services.pipeline import run_post_asr_pipeline
 
                 asr_payload, _, _ = build_transcription_payload(
@@ -415,6 +426,20 @@ class AsyncJobManager:
                 )
                 tts_fmt = str(pipeline_cfg.get("tts_response_format") or "wav").lower()
                 enable_tts = bool(pipeline_cfg.get("enable_tts", False))
+                effective_prompt_wav = prompt_wav_to_cleanup
+                if (
+                    enable_tts
+                    and prompt_wav_to_cleanup
+                    and os.path.isfile(prompt_wav_to_cleanup)
+                ):
+                    try:
+                        normalized_prompt_wav = await run_sync(
+                            prepare_prompt_wav_24k, prompt_wav_to_cleanup
+                        )
+                        effective_prompt_wav = normalized_prompt_wav
+                    except Exception:
+                        effective_prompt_wav = prompt_wav_to_cleanup
+
                 audio_out_path = (
                     str(self.results_dir / f"{job_id}.tts.{tts_fmt}")
                     if enable_tts
@@ -433,7 +458,7 @@ class AsyncJobManager:
                     enable_tts=enable_tts,
                     tts_source=str(pipeline_cfg.get("tts_source") or "auto"),
                     tts_voice=pipeline_cfg.get("tts_voice"),
-                    tts_prompt_wav_path=prompt_wav_to_cleanup,
+                    tts_prompt_wav_path=effective_prompt_wav,
                     tts_prompt_text=str(pipeline_cfg.get("tts_prompt_text") or ""),
                     tts_instruct=str(pipeline_cfg.get("tts_instruct") or ""),
                     tts_speed=float(pipeline_cfg.get("tts_speed", 1.0)),
@@ -480,6 +505,8 @@ class AsyncJobManager:
                 cleanup_temp_file(job.input_path)
             if prompt_wav_to_cleanup and os.path.exists(prompt_wav_to_cleanup):
                 cleanup_temp_file(prompt_wav_to_cleanup)
+            if normalized_prompt_wav and os.path.exists(normalized_prompt_wav):
+                cleanup_temp_file(normalized_prompt_wav)
 
     def _enqueue_webhook(self, record: JobRecord, *, payload: Any) -> None:
         """Enqueue webhook delivery asynchronously so ASR workers never block on callbacks."""

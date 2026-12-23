@@ -105,8 +105,8 @@
 | 握手就绪 | `{"ready": true, "speaker_diarization": true, "translation": true, "tts": true, "tts_voice": "voice_xxx", "tts_format": "pcm"}` | 收到后即可开始发音频帧 |
 | ASR 增量字幕 | `{"delta": "你好", "audio_ms": 1280, "inference_ms": 48.2, "utterance": 0, "utterance_end": false, "language": "zh", "done": false}` | 稳定前缀不回改；`utterance_end=true` 表示停顿断句 |
 | 实时说话人 | `{"utterance": 0, "speaker": "说话人1"}` | 对应 `utterance` 的说话人标签 |
-| 翻译草稿 | `{"type": "translation_partial", "utterance": 0, "source_text": "你好", "translated_text": "Hello", "source_lang": "zh", "target_lang": "en"}` | 说话过程中的实时草稿译文 |
-| 翻译定稿 | `{"type": "translation_final", "utterance": 0, "source_text": "你好，请问有什么事？", "translated_text": "Hello, how can I help you?", "source_lang": "zh", "target_lang": "en"}` | 句末定稿译文 |
+| 翻译草稿 | `{"type": "translation_delta", "utterance": 0, "source_text": "你好", "translated_text": "Hello", "source_lang": "zh", "target_lang": "en", "final": false}` | 说话过程中的实时草稿译文 |
+| 翻译定稿 | `{"type": "translation_final", "utterance": 0, "source_text": "你好，请问有什么事？", "translated_text": "Hello, how can I help you?", "source_lang": "zh", "target_lang": "en", "final": true}` | 句末定稿译文 |
 | TTS 开始 | `{"type": "tts_start", "utterance": 0, "text": "Hello, how can I help you?", "voice": "voice_xxx", "sample_rate": 24000, "format": "pcm"}` | 该句开始合成语音 |
 | TTS 音频分片 | `{"type": "tts_audio", "utterance": 0, "seq": 0, "sample_rate": 24000, "format": "pcm", "audio_base64": "UklGR..."}` | Base64 编码的音频分片（按 `seq` 顺序播放） |
 | TTS 单句完成 | `{"type": "tts_end", "utterance": 0, "sample_rate": 24000, "format": "pcm", "audio_bytes": 96000, "duration_ms": 2000.0}` | 该句语音推送完毕 |

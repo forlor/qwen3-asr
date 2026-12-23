@@ -90,8 +90,64 @@ def _strip_thinking(text: str) -> str:
     return cleaned
 
 
+class _ThinkTagStreamFilter:
+    """Streaming filter that strips <think>...</think> even when tags span chunk boundaries."""
+
+    _OPEN = "<think>"
+    _CLOSE = "</think>"
+
+    def __init__(self) -> None:
+        self._in_think = False
+        self._buf = ""
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        self._buf += chunk
+        out: list[str] = []
+        while self._buf:
+            lower = self._buf.lower()
+            if self._in_think:
+                idx = lower.find(self._CLOSE)
+                if idx != -1:
+                    self._buf = self._buf[idx + len(self._CLOSE) :]
+                    self._in_think = False
+                    continue
+                # Retain tail that could be a partial "</think>" prefix.
+                keep = len(self._CLOSE) - 1
+                if len(self._buf) > keep:
+                    self._buf = self._buf[-keep:]
+                break
+            else:
+                idx = lower.find(self._OPEN)
+                if idx != -1:
+                    if idx > 0:
+                        out.append(self._buf[:idx])
+                    self._buf = self._buf[idx + len(self._OPEN) :]
+                    self._in_think = True
+                    continue
+                # Emit safe prefix; hold up to len("<think>")-1 trailing chars if '<' appears.
+                lt_idx = self._buf.rfind("<")
+                if lt_idx != -1 and len(self._buf) - lt_idx < len(self._OPEN):
+                    if lt_idx > 0:
+                        out.append(self._buf[:lt_idx])
+                    self._buf = self._buf[lt_idx:]
+                    break
+                out.append(self._buf)
+                self._buf = ""
+        return "".join(out)
+
+    def flush(self) -> str:
+        if self._in_think:
+            self._buf = ""
+            return ""
+        rem = self._buf
+        self._buf = ""
+        return rem
+
+
 class OpenAICompatTranslationProvider(TranslationProvider):
-    """Async OpenAI-compatible /v1/chat/completions client (zero local GPU VRAM)."""
+    """Async OpenAI-compatible /v1/chat/completions client with HTTP Keep-Alive pool."""
 
     def __init__(
         self,
@@ -107,6 +163,22 @@ class OpenAICompatTranslationProvider(TranslationProvider):
         self._model = model
         self._timeout = timeout
         self._disable_thinking = disable_thinking
+        self._client: Optional[httpx.AsyncClient] = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=self.timeout,
+                limits=httpx.Limits(
+                    max_connections=64, max_keepalive_connections=32
+                ),
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
 
     @property
     def api_base(self) -> str:
@@ -206,15 +278,18 @@ class OpenAICompatTranslationProvider(TranslationProvider):
         )
         payload = self._build_payload(messages, stream=False)
         started = time.perf_counter()
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(
-                self._endpoint(), headers=self._headers(), json=payload
+        client = self._get_client()
+        resp = await client.post(
+            self._endpoint(),
+            headers=self._headers(),
+            json=payload,
+            timeout=self.timeout,
+        )
+        if resp.status_code >= 400:
+            raise DefaultServerErrorException(
+                f"Translation upstream returned HTTP {resp.status_code}: {resp.text[:300]}"
             )
-            if resp.status_code >= 400:
-                raise DefaultServerErrorException(
-                    f"Translation upstream returned HTTP {resp.status_code}: {resp.text[:300]}"
-                )
-            data = resp.json()
+        data = resp.json()
 
         choices = data.get("choices") or []
         if not choices:
@@ -246,52 +321,42 @@ class OpenAICompatTranslationProvider(TranslationProvider):
             request, source_lang=src_lang, target_lang=tgt_lang
         )
         payload = self._build_payload(messages, stream=True)
-        in_think = False
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            async with client.stream(
-                "POST", self._endpoint(), headers=self._headers(), json=payload
-            ) as resp:
-                if resp.status_code >= 400:
-                    body = await resp.aread()
-                    raise DefaultServerErrorException(
-                        f"Translation upstream returned HTTP {resp.status_code}: {body.decode(errors='ignore')[:300]}"
-                    )
-                async for line in resp.aiter_lines():
-                    if not line or not line.startswith("data:"):
-                        continue
-                    chunk_str = line[5:].strip()
-                    if chunk_str == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(chunk_str)
-                    except json.JSONDecodeError:
-                        continue
-                    choices = chunk.get("choices") or []
-                    if not choices:
-                        continue
-                    delta = choices[0].get("delta", {}).get("content")
-                    if not delta:
-                        continue
-                    text = str(delta)
-                    if "<think>" in text:
-                        in_think = True
-                        before = text.split("<think>", 1)[0]
-                        if before:
-                            yield before
-                        if "</think>" in text:
-                            in_think = False
-                            after = text.split("</think>", 1)[1]
-                            if after:
-                                yield after
-                        continue
-                    if in_think:
-                        if "</think>" in text:
-                            in_think = False
-                            after = text.split("</think>", 1)[1]
-                            if after:
-                                yield after
-                        continue
-                    yield text
+        think_filter = _ThinkTagStreamFilter()
+        client = self._get_client()
+        async with client.stream(
+            "POST",
+            self._endpoint(),
+            headers=self._headers(),
+            json=payload,
+            timeout=self.timeout,
+        ) as resp:
+            if resp.status_code >= 400:
+                body = await resp.aread()
+                raise DefaultServerErrorException(
+                    f"Translation upstream returned HTTP {resp.status_code}: {body.decode(errors='ignore')[:300]}"
+                )
+            async for line in resp.aiter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                chunk_str = line[5:].strip()
+                if chunk_str == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(chunk_str)
+                except json.JSONDecodeError:
+                    continue
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta", {}).get("content")
+                if not delta:
+                    continue
+                piece = think_filter.feed(str(delta))
+                if piece:
+                    yield piece
+            tail = think_filter.flush()
+            if tail:
+                yield tail
 
     async def complete_json(
         self, *, system_prompt: str, user_prompt: str, max_tokens: int = 1024
@@ -303,15 +368,18 @@ class OpenAICompatTranslationProvider(TranslationProvider):
         payload = self._build_payload(
             messages, stream=False, max_tokens=max_tokens, temperature=0.0
         )
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(
-                self._endpoint(), headers=self._headers(), json=payload
+        client = self._get_client()
+        resp = await client.post(
+            self._endpoint(),
+            headers=self._headers(),
+            json=payload,
+            timeout=self.timeout,
+        )
+        if resp.status_code >= 400:
+            raise DefaultServerErrorException(
+                f"LLM upstream returned HTTP {resp.status_code}: {resp.text[:300]}"
             )
-            if resp.status_code >= 400:
-                raise DefaultServerErrorException(
-                    f"LLM upstream returned HTTP {resp.status_code}: {resp.text[:300]}"
-                )
-            data = resp.json()
+        data = resp.json()
         choices = data.get("choices") or []
         if not choices:
             raise DefaultServerErrorException("LLM upstream returned empty choices")

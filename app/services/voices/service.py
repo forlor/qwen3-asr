@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-import time
+import tempfile
 import uuid
 from contextlib import ExitStack
 from pathlib import Path
@@ -18,12 +18,11 @@ from app.core.config import settings
 from app.core.exceptions import InvalidParameterException, NotFoundException
 from app.core.executor import run_sync
 from app.core.metrics import get_metrics
-from app.services.asr.offline_transcription_service import (
-    OfflineTranscriptionOptions,
-    get_offline_transcription_service,
-)
+from app.services.asr.long_audio import PreparedLongAudio
+from app.services.asr.runtime import get_runtime_router
 from app.services.audio import get_audio_service
 from app.utils.audio import cleanup_temp_file, save_upload_file_to_temp_file
+from app.utils.audio_splitter import AudioSplitter
 from app.utils.speaker_diarizer import DiarizationResult, get_speaker_diarizer
 
 from .extractor import (
@@ -62,6 +61,47 @@ def _convert_to_24k_mono_wav(src_path: str, dst_path: str) -> float:
     return round(len(audio) / 24000.0, 3)
 
 
+def _run_segments_with_existing_diarization(
+    engine: Any, normalized_path: str, diarization: DiarizationResult
+) -> list[dict[str, Any]]:
+    """Transcribe a normalized mono recording reusing an existing Nemotron diarization pass."""
+    Path(settings.TEMP_DIR).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix="voice-asr-", dir=settings.TEMP_DIR
+    ) as tmp_dir:
+        segments = AudioSplitter().split_audio_file(
+            normalized_path,
+            output_dir=tmp_dir,
+            speech_segments=diarization.speech_intervals_ms(),
+        )
+        seg_results = engine.transcribe_segments(
+            segments,
+            hotwords="",
+            sample_rate=16000,
+            word_timestamps=True,
+        )
+        asr_result = PreparedLongAudio(
+            segments=segments,
+            duration=diarization.duration,
+            diarization=diarization,
+        ).finish(
+            seg_results,
+            1.0,
+            word_timestamps=False,
+            snap_boundaries=(getattr(engine, "aligner", None) is None),
+        )
+        return [
+            {
+                "speaker": seg.speaker_id or "未知说话人",
+                "start": round(seg.start_time, 3),
+                "end": round(seg.end_time, 3),
+                "text": seg.text,
+            }
+            for seg in asr_result.segments
+            if seg.text
+        ]
+
+
 class VoiceService:
     def __init__(
         self,
@@ -73,7 +113,7 @@ class VoiceService:
         transcribe_dialogue_fn: Optional[Callable[..., Any]] = None,
         llm_complete_json_fn: Optional[Callable[..., Any]] = None,
     ) -> None:
-        self._db_path = db_path or settings.JOB_DB_PATH
+        self._db_path = db_path or settings.VOICE_DB_PATH
         self._storage_dir = Path(storage_dir or settings.VOICE_STORAGE_DIR)
         self._registered_dir = self._storage_dir / "registered"
         self._staging_dir = self._storage_dir / "staging"
@@ -162,7 +202,9 @@ class VoiceService:
             elif source_path and os.path.isfile(source_path):
                 in_path = source_path
             else:
-                raise InvalidParameterException("Audio file is required to register a voice")
+                raise InvalidParameterException(
+                    "Audio file is required to register a voice"
+                )
 
             duration_sec = await run_sync(_convert_to_24k_mono_wav, in_path, dest_path)
             resolved_prompt = (prompt_text or "").strip()
@@ -218,6 +260,219 @@ class VoiceService:
                     return path
         return None
 
+    async def _transcribe_with_existing_diarization(
+        self, normalized_path: str, diarization: DiarizationResult
+    ) -> list[dict[str, Any]]:
+        if self._transcribe_dialogue_fn is not None:
+            return await self._transcribe_dialogue_fn(normalized_path, diarization)
+        async with await get_runtime_router().acquire_engine() as engine:
+            return await run_sync(
+                _run_segments_with_existing_diarization,
+                engine,
+                normalized_path,
+                diarization,
+            )
+
+    async def _extract_stereo_candidates(
+        self,
+        source_path: str,
+        ch_map: dict[int, str],
+        staging_dir: Path,
+    ) -> Optional[tuple[float, list[dict[str, Any]]]]:
+        try:
+            info = sf.info(source_path)
+            if info.channels < 2:
+                return None
+            audio_duration_sec = float(info.frames) / float(info.samplerate)
+            raw_data, raw_sr = await run_sync(
+                lambda: sf.read(source_path, always_2d=True, dtype="float32")
+            )
+            candidates: list[dict[str, Any]] = []
+            for ch_idx, role_name in sorted(ch_map.items()):
+                if ch_idx >= raw_data.shape[1]:
+                    continue
+                speaker_label = f"声道{ch_idx + 1}"
+                clip_cand = await run_sync(
+                    find_best_channel_slice, raw_data[:, ch_idx], raw_sr
+                )
+                if clip_cand is None:
+                    continue
+                clip_path = str(
+                    staging_dir / f"{sanitize_filename_token(speaker_label)}.wav"
+                )
+                clip_dur = await run_sync(
+                    crop_audio_clip,
+                    source_path,
+                    start_sec=clip_cand.start_sec,
+                    end_sec=clip_cand.end_sec,
+                    dest_path=clip_path,
+                    target_sr=24000,
+                    channel=ch_idx,
+                )
+                prompt_text = ""
+                try:
+                    prompt_text = await run_sync(self._transcribe_clip_fn, clip_path)
+                except Exception as exc:
+                    logger.warning(
+                        "Clip transcription failed for %s: %s", speaker_label, exc
+                    )
+                candidates.append(
+                    {
+                        "speaker_label": speaker_label,
+                        "role": role_name,
+                        "confidence": 1.0,
+                        "reason": f"双声道分离映射 (channel={ch_idx})",
+                        "sample_path": clip_path,
+                        "start_sec": clip_cand.start_sec,
+                        "end_sec": clip_cand.end_sec,
+                        "duration_sec": clip_dur,
+                        "score": clip_cand.score,
+                        "snr_db": clip_cand.snr_score,
+                        "prompt_text": prompt_text,
+                        "registered_voice_id": None,
+                    }
+                )
+            return audio_duration_sec, candidates
+        except Exception as exc:
+            logger.warning(
+                "Stereo channel mapping skipped (%s); falling back to mono diarization",
+                exc,
+            )
+            return None
+
+    async def _extract_mono_candidates(
+        self,
+        *,
+        normalized_path: str,
+        original_path: str,
+        staging_dir: Path,
+        context_hint: str,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Single-pass Nemotron diarization + ASR dialogue turns + solo clip extraction + LLM role ID."""
+        diarize_fn = self._diarize_fn or get_speaker_diarizer().diarize
+        diarization: DiarizationResult = await run_sync(diarize_fn, normalized_path)
+        dialogue_turns = await self._transcribe_with_existing_diarization(
+            normalized_path, diarization
+        )
+        dialogue_preview = list(dialogue_turns[:25])
+
+        mono_16k, _ = await run_sync(
+            lambda: librosa.load(normalized_path, sr=16000, mono=True)
+        )
+        speaker_cols: list[tuple[int, str]] = [
+            (col, label)
+            for col, label in enumerate(diarization.speaker_ids)
+            if label is not None
+        ]
+        speaker_labels = [label for _, label in speaker_cols]
+
+        role_map = await identify_dialogue_roles(
+            dialogue_turns,
+            speaker_labels,
+            context_hint=context_hint,
+            llm_complete_json=self._llm_complete_json_fn,
+        )
+
+        crop_source = original_path if os.path.isfile(original_path) else normalized_path
+        candidates: list[dict[str, Any]] = []
+        for col, speaker_label in speaker_cols:
+            solo = await run_sync(
+                find_best_solo_interval,
+                probabilities=diarization.probabilities,
+                frame_seconds=diarization.frame_seconds,
+                speaker_col=col,
+                audio=mono_16k,
+                sample_rate=16000,
+            )
+            role_info = role_map.get(speaker_label)
+            clip_path: Optional[str] = None
+            clip_dur = 0.0
+            prompt_text = ""
+            if solo is not None:
+                clip_path = str(
+                    staging_dir / f"{sanitize_filename_token(speaker_label)}.wav"
+                )
+                clip_dur = await run_sync(
+                    crop_audio_clip,
+                    crop_source,
+                    start_sec=solo.start_sec,
+                    end_sec=solo.end_sec,
+                    dest_path=clip_path,
+                    target_sr=24000,
+                )
+                try:
+                    prompt_text = await run_sync(self._transcribe_clip_fn, clip_path)
+                except Exception as exc:
+                    logger.warning(
+                        "Clip transcription failed for %s: %s", speaker_label, exc
+                    )
+
+            candidates.append(
+                {
+                    "speaker_label": speaker_label,
+                    "role": role_info.role if role_info else "unknown",
+                    "confidence": role_info.confidence if role_info else 0.0,
+                    "reason": role_info.reason if role_info else "",
+                    "sample_path": clip_path,
+                    "start_sec": solo.start_sec if solo else None,
+                    "end_sec": solo.end_sec if solo else None,
+                    "duration_sec": clip_dur,
+                    "score": solo.score if solo else 0.0,
+                    "snr_db": solo.snr_score if solo else 0.0,
+                    "prompt_text": prompt_text,
+                    "registered_voice_id": None,
+                }
+            )
+        return candidates, dialogue_preview
+
+    async def _try_auto_register(
+        self,
+        *,
+        extract_id: str,
+        target_role: Optional[str],
+        register_name: Optional[str],
+        candidates: list[dict[str, Any]],
+        tenant: str,
+        metadata: Optional[dict[str, Any]],
+    ) -> tuple[str, Optional[str]]:
+        if target_role is None:
+            return "needs_review", None
+        threshold = settings.VOICE_EXTRACT_AUTO_REGISTER_THRESHOLD
+        matched = [
+            c
+            for c in candidates
+            if c["role"] == target_role
+            and c.get("sample_path")
+            and os.path.isfile(c["sample_path"])
+        ]
+        if len(matched) != 1 or float(matched[0]["confidence"]) < threshold:
+            return "needs_review", None
+
+        chosen = matched[0]
+        voice_name = (register_name or "").strip() or f"{target_role}_{extract_id[-6:]}"
+        reg_meta = dict(metadata or {})
+        reg_meta.update(
+            {
+                "extract_id": extract_id,
+                "speaker_label": chosen["speaker_label"],
+                "role_confidence": chosen["confidence"],
+                "role_reason": chosen["reason"],
+                "auto_registered": True,
+            }
+        )
+        voice = await self.register_voice(
+            name=voice_name,
+            role=target_role,
+            language="zh",
+            prompt_text=chosen.get("prompt_text") or "",
+            source_path=chosen["sample_path"],
+            tenant=tenant,
+            source_type="dialogue_extract",
+            metadata=reg_meta,
+        )
+        chosen["registered_voice_id"] = voice.voice_id
+        return "completed", voice.voice_id
+
     async def extract_from_dialogue(
         self,
         *,
@@ -244,7 +499,6 @@ class VoiceService:
 
         resources = ExitStack()
         staged_upload: Optional[str] = uploaded_path
-        started = time.perf_counter()
         try:
             if audio_file is not None and staged_upload is None:
                 staged_upload, _ = await save_upload_file_to_temp_file(audio_file)
@@ -256,78 +510,14 @@ class VoiceService:
             dialogue_preview: list[dict[str, Any]] = []
             audio_duration_sec = 0.0
 
-            # Fast path: stereo dual-channel recording with explicit channel_mapping.
-            used_stereo = False
-            if ch_map and staged_upload and os.path.isfile(staged_upload):
-                try:
-                    info = sf.info(staged_upload)
-                    if info.channels >= 2:
-                        used_stereo = True
-                        audio_duration_sec = float(info.frames) / float(info.samplerate)
-                        raw_data, raw_sr = await run_sync(
-                            lambda: sf.read(
-                                staged_upload, always_2d=True, dtype="float32"
-                            )
-                        )
-                        for ch_idx, role_name in sorted(ch_map.items()):
-                            if ch_idx >= raw_data.shape[1]:
-                                continue
-                            speaker_label = f"声道{ch_idx + 1}"
-                            clip_cand = await run_sync(
-                                find_best_channel_slice,
-                                raw_data[:, ch_idx],
-                                raw_sr,
-                            )
-                            if clip_cand is None:
-                                continue
-                            clip_path = str(
-                                staging_dir
-                                / f"{sanitize_filename_token(speaker_label)}.wav"
-                            )
-                            clip_dur = await run_sync(
-                                crop_audio_clip,
-                                staged_upload,
-                                start_sec=clip_cand.start_sec,
-                                end_sec=clip_cand.end_sec,
-                                dest_path=clip_path,
-                                target_sr=24000,
-                                channel=ch_idx,
-                            )
-                            prompt_text = ""
-                            try:
-                                prompt_text = await run_sync(
-                                    self._transcribe_clip_fn, clip_path
-                                )
-                            except Exception as exc:
-                                logger.warning(
-                                    "Clip transcription failed for %s: %s",
-                                    speaker_label,
-                                    exc,
-                                )
-                            candidates.append(
-                                {
-                                    "speaker_label": speaker_label,
-                                    "role": role_name,
-                                    "confidence": 1.0,
-                                    "reason": f"双声道分离映射 (channel={ch_idx})",
-                                    "sample_path": clip_path,
-                                    "start_sec": clip_cand.start_sec,
-                                    "end_sec": clip_cand.end_sec,
-                                    "duration_sec": clip_dur,
-                                    "score": clip_cand.score,
-                                    "snr_db": clip_cand.snr_score,
-                                    "prompt_text": prompt_text,
-                                    "registered_voice_id": None,
-                                }
-                            )
-                except Exception as exc:
-                    logger.warning(
-                        "Stereo channel mapping skipped (%s); falling back to mono diarization",
-                        exc,
-                    )
-                    used_stereo = False
-
-            if not used_stereo:
+            stereo_result = (
+                await self._extract_stereo_candidates(staged_upload, ch_map, staging_dir)
+                if ch_map and staged_upload and os.path.isfile(staged_upload)
+                else None
+            )
+            if stereo_result is not None:
+                audio_duration_sec, candidates = stereo_result
+            else:
                 audio_prep = await run_sync(
                     resources.enter_context,
                     get_audio_service().prepare(
@@ -338,162 +528,23 @@ class VoiceService:
                         sample_rate=16000,
                     ),
                 )
-                # Ownership of staged_upload transferred to audio_service.
                 staged_upload = None
                 audio_duration_sec = audio_prep.duration
-                # Mono mixed dialogue path: Nemotron frame probabilities + ASR dialogue turns + LLM role ID.
-                diarize_fn = self._diarize_fn or get_speaker_diarizer().diarize
-                diarization: DiarizationResult = await run_sync(
-                    diarize_fn, audio_prep.normalized_path
-                )
-
-                # Transcribe dialogue turns for semantic role identification.
-                if self._transcribe_dialogue_fn is not None:
-                    dialogue_turns = await self._transcribe_dialogue_fn(
-                        audio_prep.normalized_path, diarization
-                    )
-                else:
-                    asr_task = await get_offline_transcription_service().start_transcription(
-                        uploaded_path=None,
-                        audio_data=Path(audio_prep.normalized_path).read_bytes(),
-                        filename="dialogue.wav",
-                        options=OfflineTranscriptionOptions(
-                            sample_rate=16000,
-                            enable_speaker_diarization=True,
-                            word_timestamps=False,
-                            task_id=extract_id,
-                        ),
-                    )
-                    asr_result = await asr_task
-                    dialogue_turns = [
-                        {
-                            "speaker": seg.speaker_id or "未知说话人",
-                            "start": round(seg.start_time, 3),
-                            "end": round(seg.end_time, 3),
-                            "text": seg.text,
-                        }
-                        for seg in asr_result.segments
-                        if seg.text
-                    ]
-
-                dialogue_preview = list(dialogue_turns[:25])
-
-                # Load 16k mono waveform once for solo interval energy/SNR scoring.
-                mono_16k, _ = await run_sync(
-                    lambda: librosa.load(audio_prep.normalized_path, sr=16000, mono=True)
-                )
-
-                speaker_cols: list[tuple[int, str]] = [
-                    (col, label)
-                    for col, label in enumerate(diarization.speaker_ids)
-                    if label is not None
-                ]
-                speaker_labels = [label for _, label in speaker_cols]
-
-                role_map = await identify_dialogue_roles(
-                    dialogue_turns,
-                    speaker_labels,
+                candidates, dialogue_preview = await self._extract_mono_candidates(
+                    normalized_path=audio_prep.normalized_path,
+                    original_path=audio_prep.original_path,
+                    staging_dir=staging_dir,
                     context_hint=context_hint,
-                    llm_complete_json=self._llm_complete_json_fn,
                 )
 
-                for col, speaker_label in speaker_cols:
-                    solo = await run_sync(
-                        find_best_solo_interval,
-                        probabilities=diarization.probabilities,
-                        frame_seconds=diarization.frame_seconds,
-                        speaker_col=col,
-                        audio=mono_16k,
-                        sample_rate=16000,
-                    )
-                    role_info = role_map.get(speaker_label)
-                    clip_path: Optional[str] = None
-                    clip_dur = 0.0
-                    prompt_text = ""
-                    if solo is not None:
-                        clip_path = str(
-                            staging_dir
-                            / f"{sanitize_filename_token(speaker_label)}.wav"
-                        )
-                        clip_dur = await run_sync(
-                            crop_audio_clip,
-                            audio_prep.original_path
-                            if os.path.isfile(audio_prep.original_path)
-                            else audio_prep.normalized_path,
-                            start_sec=solo.start_sec,
-                            end_sec=solo.end_sec,
-                            dest_path=clip_path,
-                            target_sr=24000,
-                        )
-                        try:
-                            prompt_text = await run_sync(
-                                self._transcribe_clip_fn, clip_path
-                            )
-                        except Exception as exc:
-                            logger.warning(
-                                "Clip transcription failed for %s: %s",
-                                speaker_label,
-                                exc,
-                            )
-
-                    candidates.append(
-                        {
-                            "speaker_label": speaker_label,
-                            "role": role_info.role if role_info else "unknown",
-                            "confidence": role_info.confidence if role_info else 0.0,
-                            "reason": role_info.reason if role_info else "",
-                            "sample_path": clip_path,
-                            "start_sec": solo.start_sec if solo else None,
-                            "end_sec": solo.end_sec if solo else None,
-                            "duration_sec": clip_dur,
-                            "score": solo.score if solo else 0.0,
-                            "snr_db": solo.snr_score if solo else 0.0,
-                            "prompt_text": prompt_text,
-                            "registered_voice_id": None,
-                        }
-                    )
-
-            # Auto-registration policy: only if target_role uniquely matches above threshold.
-            status = "needs_review"
-            auto_voice_id: Optional[str] = None
-            threshold = settings.VOICE_EXTRACT_AUTO_REGISTER_THRESHOLD
-
-            if target_role is not None:
-                matched = [
-                    c
-                    for c in candidates
-                    if c["role"] == target_role
-                    and c.get("sample_path")
-                    and os.path.isfile(c["sample_path"])
-                ]
-                if len(matched) == 1 and float(matched[0]["confidence"]) >= threshold:
-                    chosen = matched[0]
-                    voice_name = (register_name or "").strip() or (
-                        f"{target_role}_{extract_id[-6:]}"
-                    )
-                    reg_meta = dict(metadata or {})
-                    reg_meta.update(
-                        {
-                            "extract_id": extract_id,
-                            "speaker_label": chosen["speaker_label"],
-                            "role_confidence": chosen["confidence"],
-                            "role_reason": chosen["reason"],
-                            "auto_registered": True,
-                        }
-                    )
-                    voice = await self.register_voice(
-                        name=voice_name,
-                        role=target_role,
-                        language="zh",
-                        prompt_text=chosen.get("prompt_text") or "",
-                        source_path=chosen["sample_path"],
-                        tenant=tenant,
-                        source_type="dialogue_extract",
-                        metadata=reg_meta,
-                    )
-                    chosen["registered_voice_id"] = voice.voice_id
-                    auto_voice_id = voice.voice_id
-                    status = "completed"
+            status, auto_voice_id = await self._try_auto_register(
+                extract_id=extract_id,
+                target_role=target_role,
+                register_name=register_name,
+                candidates=candidates,
+                tenant=tenant,
+                metadata=metadata,
+            )
 
             record = self._store.create_extraction(
                 extract_id=extract_id,
@@ -590,7 +641,9 @@ class VoiceService:
         for ext_id in expired_ids:
             shutil.rmtree(self._staging_dir / ext_id, ignore_errors=True)
         if deleted > 0:
-            logger.info("Cleaned up %d expired voice extraction staging entries", deleted)
+            logger.info(
+                "Cleaned up %d expired voice extraction staging entries", deleted
+            )
         return deleted
 
 

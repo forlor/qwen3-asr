@@ -20,32 +20,18 @@ from app.core.exceptions import (
 from app.core.security import validate_token
 from app.services.voices import get_voice_service
 
+from .common import (
+    auth_error_response as _auth_error,
+    parse_json_dict as _parse_metadata_json,
+)
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1/voices", tags=["Voices & Extraction"])
 
 
-def _auth_error() -> JSONResponse:
-    return JSONResponse(
-        content=create_error_response(
-            error_code="AUTHENTICATION_FAILED",
-            message="Invalid authentication",
-        ),
-        status_code=401,
-    )
-
-
 def _request_tenant(request: Request) -> str:
     return str(getattr(request.state, "tenant", None) or "default")
-
-
-def _parse_metadata_json(raw: Optional[str]) -> dict[str, Any]:
-    if not raw or not raw.strip():
-        return {}
-    parsed = json.loads(raw)
-    if not isinstance(parsed, dict):
-        raise ValueError("metadata must be a JSON object")
-    return parsed
 
 
 class ConfirmExtractionRequest(BaseModel):

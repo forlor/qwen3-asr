@@ -25,6 +25,22 @@ class TTSClient:
         self._base_url = base_url
         self._token = internal_token
         self._timeout = timeout
+        self._client: Optional[httpx.AsyncClient] = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=self._timeout_sec(),
+                limits=httpx.Limits(
+                    max_connections=32, max_keepalive_connections=16
+                ),
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
 
     @property
     def base_url(self) -> str:
@@ -53,14 +69,14 @@ class TTSClient:
         if not self.is_configured:
             return {"ready": False, "configured": False}
         try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
-                resp = await client.get(
-                    f"{self.base_url}/health", headers=self._headers()
-                )
-                data = resp.json() if resp.content else {}
-                data["configured"] = True
-                data["ready"] = resp.status_code == 200 and bool(data.get("ready"))
-                return data
+            client = self._get_client()
+            resp = await client.get(
+                f"{self.base_url}/health", headers=self._headers(), timeout=3.0
+            )
+            data = resp.json() if resp.content else {}
+            data["configured"] = True
+            data["ready"] = resp.status_code == 200 and bool(data.get("ready"))
+            return data
         except Exception as exc:
             return {"ready": False, "configured": True, "error": str(exc)}
 
@@ -86,7 +102,7 @@ class TTSClient:
             "speed": speed,
             "stream": stream,
         }
-        client = httpx.AsyncClient(timeout=self._timeout_sec())
+        client = self._get_client()
         req = client.build_request(
             "POST",
             f"{self.base_url}/v1/synthesize",
@@ -97,7 +113,6 @@ class TTSClient:
         if resp.status_code >= 400:
             body = await resp.aread()
             await resp.aclose()
-            await client.aclose()
             raise DefaultServerErrorException(
                 f"TTS engine returned HTTP {resp.status_code}: {body.decode(errors='ignore')[:300]}"
             )
@@ -110,6 +125,5 @@ class TTSClient:
                         yield chunk
             finally:
                 await resp.aclose()
-                await client.aclose()
 
         return sample_rate, _iter()

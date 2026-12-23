@@ -19,6 +19,8 @@ from app.core.exceptions import (
 from app.core.security import validate_token
 from app.services.translation import get_translation_service
 
+from .common import auth_error_response as _auth_error
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1", tags=["Translation"])
@@ -47,16 +49,6 @@ class TranslateBatchRequestBody(BaseModel):
     target_lang: Literal["auto", "zh", "en"] = "auto"
     glossary: dict[str, str] = Field(default_factory=dict)
     context: str = Field(default="", max_length=2048)
-
-
-def _auth_error() -> JSONResponse:
-    return JSONResponse(
-        content=create_error_response(
-            error_code="AUTHENTICATION_FAILED",
-            message="Invalid authentication",
-        ),
-        status_code=401,
-    )
 
 
 @router.post(

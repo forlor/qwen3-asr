@@ -37,6 +37,11 @@ from app.utils.audio import (
     save_upload_file_to_temp_file,
 )
 
+from .common import (
+    auth_error_response as _auth_error,
+    prepare_prompt_wav_24k,
+)
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1", tags=["TTS"])
@@ -60,16 +65,6 @@ class SpeechRequest(BaseModel):
     )
     stream: bool = Field(
         default=False, description="是否流式返回音频分片（支持 pcm / wav）"
-    )
-
-
-def _auth_error() -> JSONResponse:
-    return JSONResponse(
-        content=create_error_response(
-            error_code="AUTHENTICATION_FAILED",
-            message="Invalid authentication",
-        ),
-        status_code=401,
     )
 
 
@@ -244,21 +239,8 @@ async def clone_speech(
         raw_path, _ = await save_upload_file_to_temp_file(prompt_audio)
         cleanup_paths.append(raw_path)
 
-        import tempfile
-        import librosa
-        import soundfile as sf
-
-        def _prepare_prompt_wav(src: str) -> str:
-            audio, _ = librosa.load(src, sr=24000, mono=True)
-            with tempfile.NamedTemporaryFile(
-                delete=False, suffix=".wav", dir=os.path.dirname(src) or None
-            ) as tmp:
-                out_path = tmp.name
-            sf.write(out_path, audio, 24000, subtype="PCM_16")
-            return out_path
-
         try:
-            prompt_wav_path = await run_sync(_prepare_prompt_wav, raw_path)
+            prompt_wav_path = await run_sync(prepare_prompt_wav_24k, raw_path)
             cleanup_paths.append(prompt_wav_path)
         except Exception:
             normalized = await run_sync(normalize_audio_for_asr, raw_path, 16000)

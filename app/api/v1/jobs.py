@@ -12,23 +12,18 @@ from fastapi.responses import JSONResponse
 from app.core.exceptions import APIException, create_error_response, get_http_status_code
 from app.core.security import validate_token
 from app.services.jobs import get_job_manager
-from app.services.realtime.protocol import MAX_CONTEXT_CHARACTERS
 
+from .common import (
+    auth_error_response as _auth_error,
+    build_asr_context,
+    invalid_param_response,
+    validate_webhook_url,
+)
 from .openai_compatible import ResponseFormat
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1/asr", tags=["Async Offline Jobs"])
-
-
-def _auth_error() -> JSONResponse:
-    return JSONResponse(
-        content=create_error_response(
-            error_code="AUTHENTICATION_FAILED",
-            message="Invalid authentication",
-        ),
-        status_code=401,
-    )
 
 
 @router.post(
@@ -54,41 +49,17 @@ async def create_job(
         return _auth_error()
 
     if not file and not audio_address:
-        return JSONResponse(
-            content=create_error_response(
-                error_code="INVALID_PARAMETER",
-                message="必须提供 file（上传文件）或 audio_address（音频 URL）其中之一",
-            ),
-            status_code=400,
+        return invalid_param_response(
+            "必须提供 file（上传文件）或 audio_address（音频 URL）其中之一"
         )
 
-    language_hint = (
-        f"Languages: {language.strip()}"
-        if language and language.strip() and language.strip().lower() != "auto"
-        else ""
-    )
-    context = "\n".join(
-        value.strip()
-        for value in (language_hint, prompt or "", hotwords or "")
-        if value.strip()
-    )
-    if len(context) > MAX_CONTEXT_CHARACTERS:
-        return JSONResponse(
-            content=create_error_response(
-                error_code="INVALID_PARAMETER",
-                message=f"Combined prompt and hotwords exceed {MAX_CONTEXT_CHARACTERS} characters",
-            ),
-            status_code=400,
-        )
+    context, ctx_err = build_asr_context(language, prompt, hotwords)
+    if ctx_err is not None:
+        return ctx_err
 
-    if webhook_url and not webhook_url.startswith(("http://", "https://")):
-        return JSONResponse(
-            content=create_error_response(
-                error_code="INVALID_PARAMETER",
-                message="webhook_url must start with http:// or https://",
-            ),
-            status_code=400,
-        )
+    webhook_err = validate_webhook_url(webhook_url)
+    if webhook_err is not None:
+        return webhook_err
 
     try:
         record = await get_job_manager().submit_job(

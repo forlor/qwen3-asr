@@ -27,12 +27,19 @@ from app.services.asr.offline_transcription_service import (
 )
 from app.services.jobs import get_job_manager
 from app.services.pipeline import resolve_direction_langs, run_post_asr_pipeline
-from app.services.realtime.protocol import MAX_CONTEXT_CHARACTERS
 from app.services.translation import get_translation_service
 from app.services.tts import get_tts_service
 from app.services.voices import get_voice_service
 from app.utils.audio import cleanup_temp_file, save_upload_file_to_temp_file
 
+from .common import (
+    auth_error_response as _auth_error,
+    build_asr_context,
+    invalid_param_response,
+    parse_json_dict,
+    prepare_prompt_wav_24k as _prepare_prompt_wav_24k,
+    validate_webhook_url,
+)
 from .openai_compatible import ResponseFormat, build_transcription_payload
 
 logger = logging.getLogger(__name__)
@@ -40,52 +47,9 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1/pipeline", tags=["Composable Pipeline"])
 
 
-def _auth_error() -> JSONResponse:
-    return JSONResponse(
-        content=create_error_response(
-            error_code="AUTHENTICATION_FAILED",
-            message="Invalid authentication",
-        ),
-        status_code=401,
-    )
-
-
 def _parse_glossary(raw: Optional[str]) -> dict[str, str]:
-    if not raw or not raw.strip():
-        return {}
-    parsed = json.loads(raw)
-    if not isinstance(parsed, dict):
-        raise ValueError("translation_glossary must be a JSON object")
+    parsed = parse_json_dict(raw, field_name="translation_glossary")
     return {str(k): str(v) for k, v in parsed.items()}
-
-
-def _build_asr_context(
-    language: Optional[str], prompt: Optional[str], hotwords: Optional[str]
-) -> str:
-    language_hint = (
-        f"Languages: {language.strip()}"
-        if language and language.strip() and language.strip().lower() != "auto"
-        else ""
-    )
-    context = "\n".join(
-        value.strip()
-        for value in (language_hint, prompt or "", hotwords or "")
-        if value.strip()
-    )
-    return context
-
-
-def _prepare_prompt_wav_24k(src_path: str) -> str:
-    import librosa
-    import soundfile as sf
-
-    audio, _ = librosa.load(src_path, sr=24000, mono=True)
-    with tempfile.NamedTemporaryFile(
-        delete=False, suffix=".wav", dir=os.path.dirname(src_path) or None
-    ) as tmp:
-        out_path = tmp.name
-    sf.write(out_path, audio, 24000, subtype="PCM_16")
-    return out_path
 
 
 @router.post(
@@ -182,15 +146,9 @@ async def pipeline_offline(
             status_code=400,
         )
 
-    context = _build_asr_context(language, prompt, hotwords)
-    if len(context) > MAX_CONTEXT_CHARACTERS:
-        return JSONResponse(
-            content=create_error_response(
-                error_code="INVALID_PARAMETER",
-                message=f"Combined prompt and hotwords exceed {MAX_CONTEXT_CHARACTERS} characters",
-            ),
-            status_code=400,
-        )
+    context, ctx_err = build_asr_context(language, prompt, hotwords)
+    if ctx_err is not None:
+        return ctx_err
 
     try:
         glossary_dict = _parse_glossary(translation_glossary)
@@ -376,24 +334,13 @@ async def create_pipeline_job(
             status_code=400,
         )
 
-    context = _build_asr_context(language, prompt, hotwords)
-    if len(context) > MAX_CONTEXT_CHARACTERS:
-        return JSONResponse(
-            content=create_error_response(
-                error_code="INVALID_PARAMETER",
-                message=f"Combined prompt and hotwords exceed {MAX_CONTEXT_CHARACTERS} characters",
-            ),
-            status_code=400,
-        )
+    context, ctx_err = build_asr_context(language, prompt, hotwords)
+    if ctx_err is not None:
+        return ctx_err
 
-    if webhook_url and not webhook_url.startswith(("http://", "https://")):
-        return JSONResponse(
-            content=create_error_response(
-                error_code="INVALID_PARAMETER",
-                message="webhook_url must start with http:// or https://",
-            ),
-            status_code=400,
-        )
+    webhook_err = validate_webhook_url(webhook_url)
+    if webhook_err is not None:
+        return webhook_err
 
     try:
         glossary_dict = _parse_glossary(translation_glossary)
