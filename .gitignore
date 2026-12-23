@@ -157,8 +157,8 @@ test_audio.*
 *.aac
 *.amr
 
-# 零样本音色文件（用户数据）
-voices/
+# 零样本音色文件（用户数据，仅忽略根目录，不忽略 app/services/voices/ 源码）
+/voices/
 
 # 模型缓存
 .cache/

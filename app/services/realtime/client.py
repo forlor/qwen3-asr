@@ -140,7 +140,12 @@ async def open_stream(config):
             max_queue=8,
         )
         try:
-            await connection.send(config.model_dump_json())
+            payload = (
+                json.dumps(config.upstream_payload())
+                if hasattr(config, "upstream_payload")
+                else config.model_dump_json()
+            )
+            await connection.send(payload)
         except ConnectionClosed:
             # Admission can reject before our config write; recv still drains
             # the buffered error frame before surfacing the close handshake.

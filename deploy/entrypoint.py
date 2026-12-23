@@ -16,6 +16,23 @@ from pathlib import Path
 
 logger = logging.getLogger("single-container")
 ENGINE_URL = "http://127.0.0.1:8001/health"
+TTS_URL_HEALTH = "http://127.0.0.1:8003/health"
+
+
+def _tts_enabled() -> bool:
+    return os.environ.get("ENABLE_TTS", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _resolve_tts_python() -> str:
+    configured = os.environ.get("TTS_PYTHON", "/opt/venv-tts/bin/python").strip()
+    if configured and Path(configured).is_file():
+        return configured
+    return sys.executable
 
 
 def api_url() -> str:
@@ -136,11 +153,12 @@ def run(
 def services() -> list[Service]:
     from app.services.realtime.openai_protocol import MAX_EVENT_BYTES
 
+    repo_root = str(Path(__file__).resolve().parents[1])
     engine_env = dict(os.environ)
     engine_env.pop("PYTHONHOME", None)
     engine_env.update(
         {
-            "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+            "PYTHONPATH": repo_root,
             "VLLM_PLUGINS": "",
             "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         }
@@ -149,13 +167,13 @@ def services() -> list[Service]:
     api_env.pop("PYTHONHOME", None)
     api_env.update(
         {
-            "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+            "PYTHONPATH": repo_root,
             "VLLM_PLUGINS": "",
             "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
             "R2T2_URL": "http://127.0.0.1:8001",
         }
     )
-    return [
+    result = [
         Service(
             "r2t2",
             [
@@ -181,6 +199,39 @@ def services() -> list[Service]:
             "ready",
             engine_env,
         ),
+    ]
+    if _tts_enabled():
+        tts_env = dict(os.environ)
+        tts_env.pop("PYTHONHOME", None)
+        tts_env.update(
+            {
+                "PYTHONPATH": repo_root,
+                "COSYVOICE_REPO_DIR": os.environ.get(
+                    "COSYVOICE_REPO_DIR", "/opt/CosyVoice"
+                ),
+            }
+        )
+        api_env["TTS_URL"] = "http://127.0.0.1:8003"
+        result.append(
+            Service(
+                "tts",
+                [
+                    _resolve_tts_python(),
+                    "-m",
+                    "uvicorn",
+                    "app.services.tts.server:create_app",
+                    "--factory",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "8003",
+                ],
+                TTS_URL_HEALTH,
+                "ready",
+                tts_env,
+            )
+        )
+    result.append(
         Service(
             "api",
             [
@@ -200,8 +251,9 @@ def services() -> list[Service]:
             api_url(),
             "model_loaded",
             api_env,
-        ),
-    ]
+        )
+    )
+    return result
 
 
 def main() -> int:
@@ -215,16 +267,24 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--healthcheck", action="store_true")
     parser.add_argument("--download-models", action="store_true")
+    parser.add_argument("--download-tts-model", action="store_true")
     args = parser.parse_args()
     if args.healthcheck:
+        tts_ok = (not _tts_enabled()) or healthy(TTS_URL_HEALTH, "ready")
         return (
             0
-            if healthy(ENGINE_URL, "ready") and healthy(api_url(), "model_loaded")
+            if healthy(ENGINE_URL, "ready")
+            and tts_ok
+            and healthy(api_url(), "model_loaded")
             else 1
         )
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s [%(name)s] %(levelname)s %(message)s"
     )
+    if args.download_tts_model:
+        from app.utils.download_models import download_tts_model
+
+        return 0 if download_tts_model() else 1
     from app.bootstrap import ensure_models_downloaded
 
     if args.download_models:

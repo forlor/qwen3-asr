@@ -9,12 +9,46 @@ from app.services.asr.model_capabilities import ModelAsset, get_model_assets
 def _download_modelscope_asset(asset: ModelAsset) -> None:
     from modelscope.hub.snapshot_download import snapshot_download
 
-    snapshot_download(
-        asset.model_id,
-        revision=asset.revision,
-        local_dir=asset.local_dir,
-        allow_patterns=list(asset.required_patterns),
+    kwargs = {
+        "revision": asset.revision,
+        "local_dir": asset.local_dir,
+    }
+    if not asset.download_all and asset.required_patterns:
+        kwargs["allow_patterns"] = list(asset.required_patterns)
+    snapshot_download(asset.model_id, **kwargs)
+
+
+def download_tts_model() -> bool:
+    """Download and verify Fun-CosyVoice3-0.5B-2512 weights into TTS_MODEL_PATH."""
+    from pathlib import Path
+    from app.services.asr.model_capabilities import get_tts_model_asset
+    from app.utils.model_loader import ModelIntegritySpec, _check_model_integrity_spec
+
+    asset = get_tts_model_asset()
+    assert asset.local_dir is not None
+    spec = ModelIntegritySpec(
+        description=asset.description,
+        path=Path(asset.local_dir),
+        required_patterns=asset.required_patterns,
+        min_total_size_bytes=asset.min_total_size_bytes,
     )
+    if _check_model_integrity_spec(spec)["ok"]:
+        print("TTS model already ready:", asset.local_dir)
+        return True
+    if is_huggingface_offline():
+        print("Offline mode: TTS model files are missing at", asset.local_dir)
+        return False
+    try:
+        _download_modelscope_asset(asset)
+        print("Downloaded", asset.model_id, "to", asset.local_dir)
+    except Exception as error:
+        print("TTS model download failed:", asset.model_id, str(error))
+        return False
+    if not _check_model_integrity_spec(spec)["ok"]:
+        print("TTS model integrity check failed after download:", asset.local_dir)
+        return False
+    print("TTS model is ready:", asset.local_dir)
+    return True
 
 
 def check_all_models() -> list[tuple[str, str, str | None]]:

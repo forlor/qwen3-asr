@@ -79,6 +79,30 @@ class Settings:
     JOB_WEBHOOK_TIMEOUT_SECONDS: float = 10.0
     JOB_WEBHOOK_SECRET: str = ""
 
+    # 翻译模块配置（默认 OpenAI 兼容协议直连内网外部大模型，如 Qwen4-25B-A3B）
+    TRANSLATION_ENABLED: bool = True
+    TRANSLATION_API_BASE: str = ""  # 例如 http://192.168.2.xxx:8000/v1
+    TRANSLATION_API_KEY: str = ""
+    TRANSLATION_MODEL: str = "qwen4-25b-a3b"
+    TRANSLATION_TIMEOUT_SECONDS: float = 30.0
+    TRANSLATION_DISABLE_THINKING: bool = True
+    TRANSLATION_MAX_CONCURRENCY: int = 8
+
+    # TTS 模块配置（单容器双 venv 子进程 Fun-CosyVoice3-0.5B-2512）
+    ENABLE_TTS: bool = False
+    TTS_URL: str = ""  # 单容器内默认由 entrypoint 注入 http://127.0.0.1:8003
+    TTS_INTERNAL_TOKEN: str = ""
+    TTS_MODEL_PATH: str = str(BASE_DIR / "models/tts/Fun-CosyVoice3-0.5B-2512")
+    TTS_GPU_MEMORY_FRACTION: float = 0.22
+    TTS_DEFAULT_VOICE: str = ""
+    TTS_TIMEOUT_SECONDS: float = 120.0
+    TTS_MAX_CONCURRENT_REQUESTS: int = 2
+
+    # 音色库与双人谈话音色提取配置
+    VOICE_STORAGE_DIR: str = str(BASE_DIR / "data" / "voices")
+    VOICE_EXTRACT_AUTO_REGISTER_THRESHOLD: float = 0.85
+    VOICE_EXTRACT_STAGING_TTL_HOURS: float = 24.0
+
     def __init__(self) -> None:
         """从环境变量读取配置"""
         self._load_from_env()
@@ -241,6 +265,92 @@ class Settings:
         )
         if self.REALTIME_MAX_SESSION_SECONDS < 0:
             raise ValueError("REALTIME_MAX_SESSION_SECONDS must be non-negative")
+
+        # 翻译模块配置
+        self.TRANSLATION_ENABLED = (
+            os.getenv("TRANSLATION_ENABLED", "true").strip().lower()
+            not in {"0", "false", "no", "off"}
+        )
+        self.TRANSLATION_API_BASE = (
+            os.getenv("TRANSLATION_API_BASE", self.TRANSLATION_API_BASE)
+            .strip()
+            .rstrip("/")
+        )
+        self.TRANSLATION_API_KEY = os.getenv(
+            "TRANSLATION_API_KEY", self.TRANSLATION_API_KEY
+        ).strip()
+        self.TRANSLATION_MODEL = (
+            os.getenv("TRANSLATION_MODEL", self.TRANSLATION_MODEL).strip()
+            or "qwen4-25b-a3b"
+        )
+        self.TRANSLATION_TIMEOUT_SECONDS = float(
+            os.getenv(
+                "TRANSLATION_TIMEOUT_SECONDS", str(self.TRANSLATION_TIMEOUT_SECONDS)
+            )
+        )
+        self.TRANSLATION_DISABLE_THINKING = (
+            os.getenv("TRANSLATION_DISABLE_THINKING", "true").strip().lower()
+            not in {"0", "false", "no", "off"}
+        )
+        self.TRANSLATION_MAX_CONCURRENCY = int(
+            os.getenv(
+                "TRANSLATION_MAX_CONCURRENCY", str(self.TRANSLATION_MAX_CONCURRENCY)
+            )
+        )
+        if not 1 <= self.TRANSLATION_MAX_CONCURRENCY <= 64:
+            raise ValueError("TRANSLATION_MAX_CONCURRENCY must be between 1 and 64")
+
+        # TTS 模块配置
+        self.ENABLE_TTS = (
+            os.getenv("ENABLE_TTS", "false").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
+        self.TTS_URL = os.getenv("TTS_URL", self.TTS_URL).strip().rstrip("/")
+        self.TTS_INTERNAL_TOKEN = os.getenv(
+            "TTS_INTERNAL_TOKEN", self.TTS_INTERNAL_TOKEN
+        ).strip()
+        self.TTS_MODEL_PATH = os.path.expanduser(
+            os.getenv("TTS_MODEL_PATH", self.TTS_MODEL_PATH)
+        )
+        self.TTS_GPU_MEMORY_FRACTION = float(
+            os.getenv("TTS_GPU_MEMORY_FRACTION", str(self.TTS_GPU_MEMORY_FRACTION))
+        )
+        if not 0.05 <= self.TTS_GPU_MEMORY_FRACTION <= 0.95:
+            raise ValueError("TTS_GPU_MEMORY_FRACTION must be between 0.05 and 0.95")
+        self.TTS_DEFAULT_VOICE = os.getenv(
+            "TTS_DEFAULT_VOICE", self.TTS_DEFAULT_VOICE
+        ).strip()
+        self.TTS_TIMEOUT_SECONDS = float(
+            os.getenv("TTS_TIMEOUT_SECONDS", str(self.TTS_TIMEOUT_SECONDS))
+        )
+        self.TTS_MAX_CONCURRENT_REQUESTS = int(
+            os.getenv(
+                "TTS_MAX_CONCURRENT_REQUESTS", str(self.TTS_MAX_CONCURRENT_REQUESTS)
+            )
+        )
+        if not 1 <= self.TTS_MAX_CONCURRENT_REQUESTS <= 16:
+            raise ValueError("TTS_MAX_CONCURRENT_REQUESTS must be between 1 and 16")
+
+        # 音色库配置
+        self.VOICE_STORAGE_DIR = os.path.expanduser(
+            os.getenv("VOICE_STORAGE_DIR", self.VOICE_STORAGE_DIR)
+        )
+        self.VOICE_EXTRACT_AUTO_REGISTER_THRESHOLD = float(
+            os.getenv(
+                "VOICE_EXTRACT_AUTO_REGISTER_THRESHOLD",
+                str(self.VOICE_EXTRACT_AUTO_REGISTER_THRESHOLD),
+            )
+        )
+        if not 0.5 <= self.VOICE_EXTRACT_AUTO_REGISTER_THRESHOLD <= 1.0:
+            raise ValueError(
+                "VOICE_EXTRACT_AUTO_REGISTER_THRESHOLD must be between 0.5 and 1.0"
+            )
+        self.VOICE_EXTRACT_STAGING_TTL_HOURS = float(
+            os.getenv(
+                "VOICE_EXTRACT_STAGING_TTL_HOURS",
+                str(self.VOICE_EXTRACT_STAGING_TTL_HOURS),
+            )
+        )
 
     @staticmethod
     def _parse_api_keys(raw: str) -> dict[str, str]:

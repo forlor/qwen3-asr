@@ -75,14 +75,23 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("Required model integrity check failed")
     preload_models()
     from .services.jobs import get_job_manager
+    from .services.voices import get_voice_service
 
     job_manager = get_job_manager()
     await job_manager.start()
+    try:
+        get_voice_service().cleanup_expired_staging()
+    except Exception as exc:
+        logger.warning("Failed to clean expired voice staging on startup: %s", exc)
     logger.info("R2T2, Nemotron and punctuation ready; alignment_mode=%s", settings.ALIGNMENT_MODE)
     try:
         yield
     finally:
         await job_manager.stop()
+        try:
+            get_voice_service().close()
+        except Exception:
+            pass
         shutdown_executor()
 
         get_runtime_router().close()

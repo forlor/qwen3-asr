@@ -11,9 +11,15 @@ from ...core.metrics import get_metrics
 from ...core.security import validate_token
 from ...services.asr.runtime import get_runtime_router
 from ...services.jobs import get_job_manager
+from ...services.translation import get_translation_service
+from ...services.tts import get_tts_service
+from ...services.voices import get_voice_service
 from .realtime import router as realtime_router
 from .openai_compatible import router as openai_router
 from .jobs import router as jobs_router
+from .translate import router as translate_router
+from .tts import router as tts_router
+from .voices import router as voices_router
 
 api_router = APIRouter()
 
@@ -25,6 +31,15 @@ api_router.include_router(openai_router)
 
 # 离线异步任务队列 API
 api_router.include_router(jobs_router)
+
+# 中英互译 API（外接 OpenAI 兼容大模型，如 Qwen4-25B-A3B）
+api_router.include_router(translate_router)
+
+# TTS 语音合成与音色克隆 API（Fun-CosyVoice3-0.5B-2512）
+api_router.include_router(tts_router)
+
+# 音色库与双人谈话音色提取 API
+api_router.include_router(voices_router)
 
 
 def _safe_job_stats() -> dict[str, int]:
@@ -94,6 +109,12 @@ async def service_status(request: Request):
         raise AuthenticationException(content, "status")
     runtime_router = get_runtime_router()
     mem = runtime_router.get_memory_usage()
+    tts_svc = get_tts_service()
+    tts_health = await tts_svc.health() if (settings.ENABLE_TTS or tts_svc.is_configured) else {"ready": False, "configured": False}
+    try:
+        voices_count = get_voice_service().count_voices()
+    except Exception:
+        voices_count = 0
     return {
         "app": settings.APP_NAME,
         "version": settings.APP_VERSION,
@@ -103,6 +124,11 @@ async def service_status(request: Request):
         "offline_no_diarization_segmenter": settings.OFFLINE_NO_DIARIZATION_SEGMENTER,
         "loaded_models": runtime_router.get_loaded_model_ids(),
         "gpu_memory": mem.get("gpu_memory"),
+        "translation_configured": get_translation_service().is_configured,
+        "translation_model": settings.TRANSLATION_MODEL,
+        "tts_enabled": settings.ENABLE_TTS,
+        "tts_ready": bool(tts_health.get("ready")),
+        "voices_count": voices_count,
         "metrics": get_metrics().snapshot(
             offline_active=int(mem.get("active_offline_requests", 0)),
             offline_max=int(mem.get("max_concurrent_offline", 1)),

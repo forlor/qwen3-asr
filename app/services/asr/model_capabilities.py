@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Optional
 
 from app.core.config import settings
 from app.services.realtime.protocol import MODEL_REPOSITORY, MODEL_REVISION
 from .punctuation import MODEL_HASHES, MODEL_ID, MODEL_REVISION as PUNCTUATION_REVISION
+
+TTS_MODEL_ID = "FunAudioLLM/Fun-CosyVoice3-0.5B-2512"
 
 
 @dataclass(frozen=True)
@@ -22,6 +25,7 @@ class ModelAsset:
     local_dir: str | None = None
     hub: str = "huggingface"
     file_hashes: tuple[tuple[str, str], ...] = ()
+    download_all: bool = False
 
 
 def get_huggingface_assets() -> list[ModelAsset]:
@@ -65,8 +69,27 @@ def get_huggingface_assets() -> list[ModelAsset]:
 
     return assets if settings.ALIGNMENT_MODE == "forced" else assets[:-1]
 
+def get_tts_model_asset() -> ModelAsset:
+    """Return the optional Fun-CosyVoice3-0.5B-2512 model asset."""
+    return ModelAsset(
+        model_id=TTS_MODEL_ID,
+        description="Fun-CosyVoice3-0.5B-2512 TTS",
+        required_patterns=("cosyvoice3.yaml", "llm.pt", "flow.pt", "hift.pt"),
+        min_total_size_bytes=500_000_000,
+        local_dir=settings.TTS_MODEL_PATH,
+        hub="modelscope",
+        download_all=True,
+    )
+
+
+def _is_tts_enabled() -> bool:
+    if settings.ENABLE_TTS:
+        return True
+    return os.getenv("ENABLE_TTS", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def get_model_assets() -> list[ModelAsset]:
-    return [
+    assets = [
         *get_huggingface_assets(),
         ModelAsset(
             model_id=MODEL_ID,
@@ -79,3 +102,6 @@ def get_model_assets() -> list[ModelAsset]:
             file_hashes=MODEL_HASHES,
         ),
     ]
+    if _is_tts_enabled():
+        assets.append(get_tts_model_asset())
+    return assets

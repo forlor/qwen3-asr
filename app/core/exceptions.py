@@ -47,7 +47,13 @@ def create_error_response(
 
 def get_http_status_code(status_code: int) -> int:
     """Map internal API status code to HTTP status code."""
-    return 500 if status_code >= 50000000 else 400
+    if status_code >= 50000000:
+        return 500
+    if status_code == 40000001:
+        return 401
+    if status_code == 40000004:
+        return 404
+    return 400
 
 
 class APIException(Exception):
@@ -74,6 +80,7 @@ class APIException(Exception):
             40000001: "AUTHENTICATION_FAILED",
             40000002: "INVALID_MESSAGE",
             40000003: "INVALID_PARAMETER",
+            40000004: "NOT_FOUND",
             50000000: "DEFAULT_SERVER_ERROR",
         }
         return code_mapping.get(status_code, "UNKNOWN_ERROR")
@@ -113,6 +120,13 @@ class InvalidParameterException(APIException):
 
     def __init__(self, message: str, task_id: str = "", details: Optional[Dict[str, Any]] = None):
         super().__init__(40000003, message, task_id, details=details)
+
+
+class NotFoundException(APIException):
+    """资源不存在异常"""
+
+    def __init__(self, message: str, task_id: str = "", details: Optional[Dict[str, Any]] = None):
+        super().__init__(40000004, message, task_id, details=details)
 
 
 class DefaultServerErrorException(APIException):

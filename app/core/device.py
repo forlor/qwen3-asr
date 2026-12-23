@@ -101,14 +101,52 @@ def apply_pytorch_vram_budget(
         if settings.ALIGNMENT_MODE == "forced"
         else 0.0
     )
-    reserved_by_vllm_gb = effective_budget * (r2t2_util + aligner_util)
-    remaining_gb = max(1.0, effective_budget - reserved_by_vllm_gb)
+    tts_util = settings.TTS_GPU_MEMORY_FRACTION if settings.ENABLE_TTS else 0.0
+    reserved_by_others_gb = effective_budget * (r2t2_util + aligner_util + tts_util)
+    remaining_gb = max(1.0, effective_budget - reserved_by_others_gb)
     fraction = round(min(1.0, remaining_gb / total_gb), 4)
     torch.cuda.set_per_process_memory_fraction(fraction, device_index)
     logger.info(
         "Applied PyTorch per-process VRAM cap: %.4f (%.1fGB of %.1fGB) for GPU_VRAM_BUDGET_GB=%.1f",
         fraction,
         remaining_gb,
+        total_gb,
+        effective_budget,
+    )
+    return fraction
+
+
+def apply_tts_vram_budget(
+    device: str,
+    *,
+    budget_gb: float | None = None,
+    tts_fraction: float | None = None,
+    device_index: int = 0,
+) -> float | None:
+    """Cap TTS PyTorch sub-process VRAM under GPU_VRAM_BUDGET_GB."""
+    from .config import settings
+
+    if device == "cpu" or not torch.cuda.is_available():
+        return None
+    effective_budget = (
+        budget_gb if budget_gb is not None else settings.GPU_VRAM_BUDGET_GB
+    )
+    if effective_budget <= 0:
+        return None
+    total_bytes = get_cuda_total_vram_bytes(device_index)
+    total_gb = total_bytes / _GIB if total_bytes > 0 else 0.0
+    if total_gb <= 0:
+        return None
+    requested_fraction = (
+        tts_fraction if tts_fraction is not None else settings.TTS_GPU_MEMORY_FRACTION
+    )
+    target_gb = min(total_gb, effective_budget * requested_fraction)
+    fraction = round(max(0.05, min(1.0, target_gb / total_gb)), 4)
+    torch.cuda.set_per_process_memory_fraction(fraction, device_index)
+    logger.info(
+        "Applied TTS process VRAM cap: %.4f (%.1fGB of %.1fGB) for GPU_VRAM_BUDGET_GB=%.1f",
+        fraction,
+        target_gb,
         total_gb,
         effective_budget,
     )

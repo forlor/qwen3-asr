@@ -18,6 +18,20 @@ class MetricsRegistry:
         self.realtime_sessions_active: int = 0
         self.realtime_ttft_ms_sum: float = 0.0
         self.realtime_ttft_count: int = 0
+        # Translation metrics
+        self.translation_success_total: int = 0
+        self.translation_error_total: int = 0
+        self.translation_latency_ms_sum: float = 0.0
+        self.translation_chars_total: int = 0
+        # TTS metrics
+        self.tts_success_total: int = 0
+        self.tts_error_total: int = 0
+        self.tts_active_requests: int = 0
+        self.tts_ttfa_ms_sum: float = 0.0
+        self.tts_ttfa_count: int = 0
+        self.tts_chars_total: int = 0
+        # Voice extraction metrics
+        self.voice_extract_total: int = 0
 
     def inc_http_request(self) -> None:
         with self._lock:
@@ -52,6 +66,46 @@ class MetricsRegistry:
             self.realtime_ttft_ms_sum += float(ttft_ms)
             self.realtime_ttft_count += 1
 
+    def record_translation(
+        self, *, status: str, elapsed_ms: float, chars: int = 0
+    ) -> None:
+        with self._lock:
+            if status == "success":
+                self.translation_success_total += 1
+            else:
+                self.translation_error_total += 1
+            if elapsed_ms > 0:
+                self.translation_latency_ms_sum += float(elapsed_ms)
+            if chars > 0:
+                self.translation_chars_total += int(chars)
+
+    def tts_request_start(self) -> None:
+        with self._lock:
+            self.tts_active_requests += 1
+
+    def tts_request_end(
+        self,
+        *,
+        status: str,
+        ttfa_ms: Optional[float] = None,
+        chars: int = 0,
+    ) -> None:
+        with self._lock:
+            self.tts_active_requests = max(0, self.tts_active_requests - 1)
+            if status == "success":
+                self.tts_success_total += 1
+            else:
+                self.tts_error_total += 1
+            if ttfa_ms is not None and ttfa_ms >= 0:
+                self.tts_ttfa_ms_sum += float(ttfa_ms)
+                self.tts_ttfa_count += 1
+            if chars > 0:
+                self.tts_chars_total += int(chars)
+
+    def inc_voice_extract(self) -> None:
+        with self._lock:
+            self.voice_extract_total += 1
+
     def snapshot(
         self,
         *,
@@ -70,6 +124,15 @@ class MetricsRegistry:
                 if self.realtime_ttft_count > 0
                 else 0.0
             )
+            mt_total = self.translation_success_total + self.translation_error_total
+            avg_mt_ms = (
+                self.translation_latency_ms_sum / mt_total if mt_total > 0 else 0.0
+            )
+            avg_tts_ttfa = (
+                self.tts_ttfa_ms_sum / self.tts_ttfa_count
+                if self.tts_ttfa_count > 0
+                else 0.0
+            )
             return {
                 "http_requests_total": self.http_requests_total,
                 "offline_success_total": self.offline_success_total,
@@ -84,6 +147,16 @@ class MetricsRegistry:
                 "realtime_sessions_started_total": self.realtime_sessions_started_total,
                 "realtime_sessions_active": self.realtime_sessions_active,
                 "realtime_ttft_ms_avg": round(avg_ttft, 2),
+                "translation_success_total": self.translation_success_total,
+                "translation_error_total": self.translation_error_total,
+                "translation_latency_ms_avg": round(avg_mt_ms, 2),
+                "translation_chars_total": self.translation_chars_total,
+                "tts_success_total": self.tts_success_total,
+                "tts_error_total": self.tts_error_total,
+                "tts_active_requests": self.tts_active_requests,
+                "tts_ttfa_ms_avg": round(avg_tts_ttfa, 2),
+                "tts_chars_total": self.tts_chars_total,
+                "voice_extract_total": self.voice_extract_total,
                 "jobs": job_stats or {},
             }
 
@@ -139,6 +212,30 @@ class MetricsRegistry:
             lines.append(
                 f'asr_jobs_count{{status="{status_name}"}} {jobs.get(status_name, 0)}'
             )
+        lines.extend(
+            [
+                "# HELP asr_translation_requests_total Total translation requests by status.",
+                "# TYPE asr_translation_requests_total counter",
+                f'asr_translation_requests_total{{status="success"}} {snap["translation_success_total"]}',
+                f'asr_translation_requests_total{{status="error"}} {snap["translation_error_total"]}',
+                "# HELP asr_translation_latency_ms_avg Average translation latency in ms.",
+                "# TYPE asr_translation_latency_ms_avg gauge",
+                f"asr_translation_latency_ms_avg {snap['translation_latency_ms_avg']}",
+                "# HELP asr_tts_requests_total Total TTS synthesis requests by status.",
+                "# TYPE asr_tts_requests_total counter",
+                f'asr_tts_requests_total{{status="success"}} {snap["tts_success_total"]}',
+                f'asr_tts_requests_total{{status="error"}} {snap["tts_error_total"]}',
+                "# HELP asr_tts_active_requests Currently running TTS requests.",
+                "# TYPE asr_tts_active_requests gauge",
+                f"asr_tts_active_requests {snap['tts_active_requests']}",
+                "# HELP asr_tts_ttfa_ms_avg Average TTS time-to-first-audio in ms.",
+                "# TYPE asr_tts_ttfa_ms_avg gauge",
+                f"asr_tts_ttfa_ms_avg {snap['tts_ttfa_ms_avg']}",
+                "# HELP asr_voice_extract_total Total dialogue voice extraction calls.",
+                "# TYPE asr_voice_extract_total counter",
+                f"asr_voice_extract_total {snap['voice_extract_total']}",
+            ]
+        )
         return "\n".join(lines) + "\n"
 
 

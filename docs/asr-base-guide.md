@@ -1,6 +1,6 @@
-# AsrServe 底座使用与运维文档
+# AsrServe 语音与翻译底座使用与运维文档
 
-本文档面向基于本仓库 `dev` 分支构建的 **企业级语音识别（ASR）底座**，完整涵盖架构与模型栈、CUDA 12.9 / 纯内网离线部署、全套同步/异步/实时 API 接入示例、Webhook 回调验签、监控指标以及 24GB 显存（RTX A5000 / L20 模拟 24G）性能调优建议。
+本文档面向基于本仓库 `dev` 分支构建的 **企业级 ASR + TTS + 中英互译一体化底座**，完整涵盖架构与模型栈、CUDA 12.9 / 纯内网离线部署、全套同步/异步/实时 ASR、外接 `Qwen4-25B-A3B` 中英互译、`Fun-CosyVoice3-0.5B-2512` 音色克隆与自然语调 TTS、**民警/罪犯双人谈话自动音色提取**、监控指标以及 24GB 显存（RTX A5000 / L20 模拟 24G）性能调优建议。
 
 ---
 
@@ -9,24 +9,30 @@
 ```mermaid
 flowchart TB
     Client["业务方客户端 / HTTP & WebSocket"]
-    subgraph Container["AsrServe 单容器双进程架构 (端口 17003 -> 8000)"]
-        API["API 网关进程 (FastAPI)<br/>• 流式大文件落盘 / 异步 SQLite 队列<br/>• Nemotron 说话人分离 (GPU)<br/>• CT-Transformer 离线标点 (CPU)<br/>• Prometheus /metrics & X-Request-ID"]
-        R2T2["私有推理进程 (127.0.0.1:8001)<br/>• Confucius4-R2T2 1.7B (vLLM)<br/>• 实时优先调度 priority=0 > 离线 priority=10<br/>• Silero / RMS 实时 VAD 断句"]
+    LLM["内网外部大模型服务<br/>Qwen4-25B-A3B (/v1/chat/completions)<br/>• 中英互译 (0 本地显存)<br/>• 谈话语义角色识别 (民警 vs 罪犯)"]
+    subgraph Container["AsrServe 单容器多进程架构 (端口 17003 -> 8000)"]
+        API["API 网关进程 (FastAPI, /opt/venv)<br/>• ASR 同步/异步队列/实时网关<br/>• 翻译编排 & 实时 ASR+翻译桥接<br/>• 音色库 & 双人谈话无重叠独白提取<br/>• Nemotron 说话人分离 (GPU) + CT-Transformer 标点 (CPU)"]
+        R2T2["ASR 私有推理进程 (127.0.0.1:8001, /opt/venv)<br/>• Confucius4-R2T2 1.7B (vLLM)<br/>• 实时优先调度 + Silero 神经 VAD"]
+        TTS["TTS 私有推理进程 (127.0.0.1:8003, /opt/venv-tts, 可选)<br/>• Fun-CosyVoice3-0.5B-2512<br/>• 零样本克隆 + 自然语调 instruct + 流式合成"]
         API <-->|"内部 HTTP / WS"| R2T2
+        API <-->|"内部 HTTP 流式 PCM"| TTS
     end
     Client <--> API
+    API <-->|"内网 OpenAI 协议"| LLM
     API --> Models[("宿主机模型目录<br/>/opt/models/qwen3-asr")]
-    API --> Data[("SQLite 任务库与结果<br/>./data")]
+    API --> Data[("SQLite 任务/音色库<br/>./data")]
 ```
 
 ### 当前启用的模型清单（`ALIGNMENT_MODE=uniform`）
 
 | 能力 | 模型 | 运行设备 | 显存/内存占用 | 说明 |
 | --- | --- | --- | --- | --- |
-| **主 ASR 识别（离线+实时共用）** | `netease-youdao/Confucius4-R2T2`（基于 **Qwen3-ASR-1.7B**） | GPU（vLLM BF16） | 权重 ~3.8 GiB，预算 `13.2 GiB`（含 7.5 GiB KV Cache） | 稳定前缀（append-only，不回改已出字）流式模型，支持中/英/混说 |
-| **说话人分离（离线+实时）** | `nvidia/Nemotron-3-Diarization` | GPU（PyTorch FP32） | 常驻 ~0.38 GiB，峰值 ~0.5–3.5 GiB | 最多支持 8 个说话人；离线同时用于语音切点检测 |
+| **主 ASR 识别（离线+实时共用）** | `netease-youdao/Confucius4-R2T2`（基于 **Qwen3-ASR-1.7B**） | GPU（vLLM BF16） | 纯 ASR 预算 `13.2 GiB`；与 TTS 同卡建议 `0.45`（`10.8 GiB`） | 稳定前缀（append-only，不回改已出字）流式模型，支持中/英/混说 |
+| **说话人分离（离线+实时）** | `nvidia/Nemotron-3-Diarization` | GPU（PyTorch FP32） | 常驻 ~0.38 GiB，峰值 ~0.5–3.5 GiB | 最多支持 8 个说话人；离线同时用于语音切点与独白纯净度打分 |
+| **TTS 语音合成与音色克隆（可选）** | `FunAudioLLM/Fun-CosyVoice3-0.5B-2512`（Apache 2.0） | GPU（独立 `/opt/venv-tts`） | 约 `3.5–4.5 GiB`（上限 `TTS_GPU_MEMORY_FRACTION=0.22`） | 3 秒零样本音色克隆 + 自然语调/情感/方言 `instruct` + 流式合成 |
+| **中英互译 & 谈话角色识别** | 内网外部 **`Qwen4-25B-A3B`** | 外部服务（OpenAI 协议） | **0 GiB 本地显存** | 默认关闭 thinking（`enable_thinking: false`）实现低延迟 |
 | **离线标点恢复** | `iic/punc_ct-transformer_zh-cn-common-vocab272727-pytorch` | CPU（FunASR） | 0 GiB 显存（约 292 MB 磁盘） | 整篇上下文恢复标点，不改写原文和数字 |
-| **实时 VAD 断句** | `Silero VAD`（可选） / `RMS` 兜底 | CPU | 0 GiB 显存（约 2.3 MB 磁盘） | 放 `silero_vad.jit` 自动启用神经抗噪断句 |
+| **实时 VAD 断句** | `Silero VAD` / `RMS` 兜底 | CPU | 0 GiB 显存（约 2.3 MB 磁盘） | 放 `silero_vad.jit` 自动启用神经抗噪断句 |
 | **词级强制对齐** | `Qwen/Qwen3-ForcedAligner-0.6B` | **已关闭** | **0 GiB** | `ALIGNMENT_MODE=uniform` 仅保留段级时间戳，省 3.6 GB 显存 |
 
 ### 底座核心优化点（相对上游原版）
@@ -72,6 +78,17 @@ flowchart TB
 | `JOB_CLEANUP_INTERVAL_SECONDS` | `300` | 定时清理巡检间隔（秒） |
 | `JOB_WEBHOOK_TIMEOUT_SECONDS` | `10` | Webhook 回调超时（秒） |
 | `JOB_WEBHOOK_SECRET` | 空 | 可选 HMAC-SHA256 回调签名密钥 |
+| `TRANSLATION_API_BASE` | 空 | 内网外部大模型地址（如 `http://192.168.2.xxx:8000/v1`），同时用于中英互译与谈话角色识别 |
+| `TRANSLATION_API_KEY` | 空 | 内网外部大模型 API Key（无鉴权时可留空） |
+| `TRANSLATION_MODEL` | `qwen4-25b-a3b` | 外部大模型名称 |
+| `TRANSLATION_DISABLE_THINKING` | `true` | 默认关闭 Qwen 思考链以获得低延迟直出译文 |
+| `ENABLE_TTS` | `false` | 设为 `true` 后在同容器内自动拉起 `/opt/venv-tts` 的 Fun-CosyVoice3 子进程（`:8003`）；24G 卡同时开启 TTS 时建议把 `R2T2_GPU_MEMORY_UTILIZATION` 改为 `0.45` |
+| `TTS_MODEL_PATH` | `./models/tts/Fun-CosyVoice3-0.5B-2512` | CosyVoice3 权重路径（对应宿主机 `/opt/models/qwen3-asr/tts/Fun-CosyVoice3-0.5B-2512`） |
+| `TTS_GPU_MEMORY_FRACTION` | `0.22` | TTS 进程占 24G 显存预算上限（约 `5.3 GiB`） |
+| `TTS_DEFAULT_VOICE` | 空 | 默认合成使用的 `voice_id`（调用 `/v1/audio/speech` 未传 `voice` 时兜底） |
+| `VOICE_STORAGE_DIR` | `./data/voices` | 注册音色 WAV 与谈话提取暂存目录（持久化在宿主机 `./data`） |
+| `VOICE_EXTRACT_AUTO_REGISTER_THRESHOLD` | `0.85` | 双人谈话语义角色识别自动入库的最低置信度阈值，低于该值自动返回 `needs_review` 供人工确认 |
+| `VOICE_EXTRACT_STAGING_TTL_HOURS` | `24` | 未确认的谈话提取候选音频保留小时数，到期自动清理 |
 
 ---
 
@@ -116,6 +133,12 @@ docker run --rm -it \
 # （可选，推荐）下载 2.3MB Silero 神经 VAD 权重
 curl -L -o /opt/models/qwen3-asr/vad/silero_vad.jit \
   https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.jit
+
+# （可选，启用 TTS 时执行）下载 Fun-CosyVoice3-0.5B-2512 权重到宿主机 /opt/models/qwen3-asr/tts/
+docker run --rm -it \
+  -e HF_HUB_OFFLINE=0 \
+  -v /opt/models/qwen3-asr:/app/models \
+  quantatrisk/asrserve:gpu --download-tts-model
 
 # 4. 启动服务（模型已齐后可先切到离线模式，启动不联网）
 sed -i 's/^HF_HUB_OFFLINE=0/HF_HUB_OFFLINE=1/' .env
@@ -327,6 +350,123 @@ async def stream_pcm(pcm_bytes: bytes):
 
 ---
 
+### 4.5 中英互译与实时 ASR 同步翻译（外接 `Qwen4-25B-A3B`）
+
+在 `.env` 配置好 `TRANSLATION_API_BASE`（如 `http://192.168.2.xxx:8000/v1`）与 `TRANSLATION_MODEL=qwen4-25b-a3b` 后即可使用，不占用本地任何显存。
+
+#### 1) 单条 / 流式 SSE 翻译：`POST /v1/translate`
+```bash
+# 同步中译英（支持 glossary 术语表与 context 领域上下文）
+curl -X POST http://192.168.2.240:17003/v1/translate \
+  -H "Content-Type: application/json" \
+  -d '{
+    "text": "请如实说明你在监区近期的改造表现。",
+    "source_lang": "zh",
+    "target_lang": "en",
+    "glossary": {"监区": "ward", "改造表现": "rehabilitation performance"},
+    "stream": false
+  }'
+
+# 批量并发翻译（自动受 TRANSLATION_MAX_CONCURRENCY 限流）
+curl -X POST http://192.168.2.240:17003/v1/translate/batch \
+  -H "Content-Type: application/json" \
+  -d '{"texts": ["你好", "Good morning"], "source_lang": "auto", "target_lang": "auto"}'
+```
+
+#### 2) 实时语音流式同步翻译（`WS /v1/stream`）
+在 WebSocket 握手 JSON 中增加 `translation` 字段即可在实时出字的同时异步推送译文（不阻塞 ASR 主流）：
+```json
+{
+  "context": "会议术语：AsrServe",
+  "translation": {
+    "enabled": true,
+    "source_lang": "auto",
+    "target_lang": "en",
+    "glossary": {"监区": "ward"}
+  }
+}
+```
+服务端会持续推送草稿译文与句末定稿译文：
+* 草稿事件：`{"type": "translation_partial", "utterance": 0, "source_text": "...", "translated_text": "...", "source_lang": "zh", "target_lang": "en"}`
+* 定稿事件：`{"type": "translation_final", "utterance": 0, "source_text": "...", "translated_text": "...", "source_lang": "zh", "target_lang": "en"}`
+
+---
+
+### 4.6 TTS 语音合成与自然语调音色克隆（`Fun-CosyVoice3-0.5B-2512`）
+
+在 `.env` 中设置 `ENABLE_TTS=true`、完成权重下载并重编镜像（`TARGET=cu129 ./build.sh`）后生效；24GB 显存建议同步将 `R2T2_GPU_MEMORY_UTILIZATION` 调至 `0.45`。
+
+#### 1) 指定音色库 ID 合成 + 自然语调/情感/方言提示词：`POST /v1/audio/speech`
+```bash
+# OpenAI 兼容 JSON，支持 wav / mp3 / pcm 与 stream=true 流式返回
+curl -X POST http://192.168.2.240:17003/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "fun-cosyvoice3",
+    "input": "报告警官，这段时间我认真反思了自己的问题，一定严格遵守监规纪律。",
+    "voice": "voice_xxxxxxxxxxxx",
+    "instruct": "语气诚恳克制、语速略慢、自然对话感",
+    "speed": 1.0,
+    "response_format": "wav",
+    "stream": false
+  }' --output reply.wav
+```
+
+#### 2) 即时零样本克隆合成（免入库）：`POST /v1/tts/clone`
+```bash
+curl -X POST http://192.168.2.240:17003/v1/tts/clone \
+  -F "text=您好，这是即时克隆并叠加自然语调的测试语音。" \
+  -F "prompt_audio=@ref_6s.wav" \
+  -F "instruct=语气沉稳自然、清晰洪亮" \
+  -F "response_format=wav" \
+  --output cloned.wav
+```
+
+#### 3) 实时流式推送 WebSocket：`WS /v1/tts/stream`
+握手发送 `{"voice": "voice_xxxx", "instruct": "自然对话语气", "speed": 1.0}`；随后逐句发送 `{"text": "..."}`，服务端即时推回二进制 24kHz PCM16 音频帧并在每句后发送 `{"type": "segment_done", "sample_rate": 24000}`，发送 `{"type": "end"}` 结束会话。
+
+---
+
+### 4.7 音色库与双人谈话音色自动提取（无民警声纹全自动方案）
+
+针对**单声道混音的民警与罪犯个别谈话录音**，底座通过三步自动提取并区分角色：
+1. **Nemotron 帧级概率过滤**：扫描 `target_prob >= 0.85` 且 `max_other_prob <= 0.10` 的纯净无重叠独白区间，结合波形信噪比与能量打分，为每位说话人截取最优 5~10 秒参考片段，并用 R2T2 转写对应精准 `prompt_text`。
+2. **对话语义角色识别**：将带说话人标签的谈话转写送入内网 `Qwen4-25B-A3B`，结合称呼、问答主导权、语境语义自动区分 `officer`（民警）与 `inmate`（罪犯），输出 `confidence` 与中文判别理由。
+3. **高置信度自动入库 + 低置信度人工复核兜底**：若传入 `auto_register_role=inmate` 且唯一匹配且置信度 `>= 0.85`，直接注册为音色返回 `voice_id`；否则返回 `status="needs_review"` 及全部候选试听链接，前端试听后调 `confirm` 确认入库。
+
+```bash
+# 1. 从单声道混音谈话中自动提取并注册罪犯音色（支持传 audit metadata）
+curl -X POST http://192.168.2.240:17003/v1/voices/extract \
+  -F "file=@interview_mono.wav" \
+  -F "auto_register_role=inmate" \
+  -F "register_name=在押人员-张三" \
+  -F 'metadata={"case_id":"C2026-001","subject_id":"S0012"}'
+
+# 若为双声道分轨录音，可直接指定声道映射（跳过语义猜测，置信度 1.0）：
+#   -F "channel_mapping=left:officer,right:inmate"
+
+# 2. 当返回 status="needs_review" 时，试听候选音频并人工确认入库
+curl "http://192.168.2.240:17003/v1/voices/extract/<extract_id>/candidates/说话人2/sample" -o preview.wav
+
+curl -X POST "http://192.168.2.240:17003/v1/voices/extract/<extract_id>/confirm" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "speaker_label": "说话人2",
+    "name": "在押人员-张三",
+    "role": "inmate",
+    "metadata": {"reviewed_by": "officer_wang"}
+  }'
+
+# 3. 常规音色库管理（单人直接注册 / 列表 / 试听 / 删除）
+curl -X POST http://192.168.2.240:17003/v1/voices \
+  -F "file=@clean_single.wav" -F "name=标准男声" -F "role=preset"
+curl "http://192.168.2.240:17003/v1/voices?role=inmate"
+curl "http://192.168.2.240:17003/v1/voices/<voice_id>/sample" -o sample.wav
+curl -X DELETE "http://192.168.2.240:17003/v1/voices/<voice_id>"
+```
+
+---
+
 ## 5. 运维监控与链路追踪
 
 * **健康检查**：`GET /health`（供 Docker / K8s / Nginx 探活，不阻塞离线任务槽位）
@@ -339,6 +479,9 @@ async def stream_pcm(pcm_bytes: bytes):
   * `asr_realtime_sessions_active` / `asr_realtime_sessions_started_total`：实时活跃连接与累计会话数
   * `asr_realtime_ttft_ms_avg`：实时平均首字延迟（ms）
   * `asr_jobs_count{status="queued|processing|completed|failed|cancelled"}`：异步任务队列状态分布
+  * `asr_translation_requests_total{status="success|error"}` / `asr_translation_latency_ms_avg`：翻译请求数与平均延迟
+  * `asr_tts_requests_total{status="success|error"}` / `asr_tts_active_requests` / `asr_tts_ttfa_ms_avg`：TTS 合成数、并发与首包延迟
+  * `asr_voice_extract_total`：谈话音色提取累计次数
 * **全链路追踪**：所有 HTTP 请求自动接受或生成 `X-Request-ID` 并在响应头回传，同时写入服务端日志（含多租户 `tenant` 标识）。
 
 ---
@@ -359,11 +502,14 @@ async def stream_pcm(pcm_bytes: bytes):
 
 ---
 
-## 7. 后续扩展预留（实时中译英 / 英译中）
+## 7. 24GB 显存（RTX A5000）ASR + TTS + 翻译同卡预算参考
 
-当前实时底座已为后续接入**实时中译英 / 英译中**完成前置铺垫：
-1. R2T2 实时 `delta` 严格单调追加（不回改已出字），可直接送入下游增量翻译模型避免译文闪烁；
-2. 实时事件已透传识别语种字段 `language`（如 `"zh"` / `"en"`），可直接自动判定中→英 / 英→中方向；
-3. Silero 神经 VAD 精准输出 `utterance_end`，可直接触发整句定稿译文刷新。
+当在单张 24GB RTX A5000（或 48GB L20 开启 `GPU_VRAM_BUDGET_GB=24`）上同时启用全部三大能力时，实测与规划显存分配如下：
 
-后续启用实时翻译时，仅需新增 `app/services/translation/` 并在网关消费 `delta` 与 `utterance_end` 同步推送 `translation_delta` / `translation_final` 即可，无需改动底层 ASR 引擎。
+| 进程 / 组件 | 显存分配 | 配置项 |
+| --- | --- | --- |
+| **ASR (`r2t2`, Confucius4-R2T2 1.7B)** | ~`10.8 GiB`（含权重 3.8 GiB + KV Cache ~5.5 GiB） | `R2T2_GPU_MEMORY_UTILIZATION=0.45` |
+| **TTS (`tts`, Fun-CosyVoice3-0.5B-2512)** | ~`3.5–4.5 GiB`（硬上限 `5.3 GiB`） | `ENABLE_TTS=true`, `TTS_GPU_MEMORY_FRACTION=0.22` |
+| **说话人分离 (`api`, Nemotron-3-Diarization)** | 常驻 ~`0.4 GiB`（峰值 ~`1.5 GiB`） | 自动受剩余预算硬限制 |
+| **中英互译 + 角色语义识别 (`Qwen4-25B-A3B`)** | **`0 GiB`**（走内网外部服务） | `TRANSLATION_API_BASE` |
+| **合计峰值 / 安全余量** | **约 `17–19 GiB / 24 GiB`**（保留 ~5 GiB 余量防 OOM） | `GPU_VRAM_BUDGET_GB=24` |

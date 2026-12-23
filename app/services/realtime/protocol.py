@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import deque
+from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -25,9 +26,21 @@ OFFLINE_CONCURRENCY = 1 if settings.DEVICE == "cpu" else 8
 PROTOCOL_VERSION = 1
 
 
+class StreamTranslationConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    enabled: bool = False
+    direction: Literal["auto", "zh2en", "en2zh"] = "auto"
+    glossary: dict[str, str] = Field(default_factory=dict)
+
+
 class StreamConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     context: str = Field(default="", max_length=MAX_CONTEXT_CHARACTERS)
+    translation: Optional[StreamTranslationConfig] = None
+
+    def upstream_payload(self) -> dict[str, str]:
+        """Strip gateway-only fields before sending to the private R2T2 engine."""
+        return {"context": self.context}
 
 
 class StreamError(Exception):

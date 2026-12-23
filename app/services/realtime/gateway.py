@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from app.core.config import settings
 from app.core.metrics import get_metrics
 from app.core.security import validate_websocket_token
+from app.services.translation import RealtimeTranslationBridge, get_translation_service
 
 from .client import open_stream, receive_event
 from .protocol import (
@@ -48,6 +49,21 @@ async def handle_stream(websocket: WebSocket):
         config = StreamConfig.model_validate(
             await asyncio.wait_for(websocket.receive_json(), 10)
         )
+        translator: RealtimeTranslationBridge | None = None
+        if config.translation and config.translation.enabled:
+            mt_service = get_translation_service()
+            if not mt_service.is_configured:
+                raise StreamError(
+                    "translation_unavailable",
+                    "Realtime translation requested but TRANSLATION_API_BASE is not configured",
+                    503,
+                )
+            translator = RealtimeTranslationBridge(
+                direction=config.translation.direction,
+                glossary=config.translation.glossary,
+                context=config.context,
+                service=mt_service,
+            )
         speakers = SpeakerStream()
         async with open_stream(config) as (upstream, ready):
             lock = asyncio.Lock()
@@ -55,6 +71,10 @@ async def handle_stream(websocket: WebSocket):
             speaker_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=64)
             speaker_done = asyncio.Event()
             speaker_end_queued = False
+            translation_queue: asyncio.Queue[dict | None] = asyncio.Queue(maxsize=64)
+            translation_done = asyncio.Event()
+            if translator is None:
+                translation_done.set()
 
             async def send(*events):
                 async with lock:  # Audio and result tasks both emit labels.
@@ -66,8 +86,25 @@ async def handle_stream(websocket: WebSocket):
                     ready,
                     max_session_seconds=max_seconds,
                     speaker_diarization=speakers.model is not None,
+                    translation=translator is not None,
                 )
             )
+
+            async def run_translations():
+                if translator is None:
+                    return
+                try:
+                    while True:
+                        ev = await translation_queue.get()
+                        if ev is None:
+                            return
+                        out_events = await translator.on_asr_event(ev)
+                        if out_events:
+                            await send(*out_events)
+                finally:
+                    translation_done.set()
+
+            translation_task = asyncio.create_task(run_translations())
 
             async def run_speakers():
                 try:
@@ -135,20 +172,29 @@ async def handle_stream(websocket: WebSocket):
                             )
                         start_ms, spoken = event["audio_ms"], False
                     if event["done"]:
-                        # Every label precedes done, so clients can close on it.
+                        # Every label and final translation precedes done, so clients can close on it.
                         if not speaker_end_queued:
                             speaker_end_queued = True
                             await asyncio.wait_for(speaker_queue.put(None), 5)
+                        if translator is not None:
+                            await asyncio.wait_for(translation_queue.put(event), 5)
+                            await asyncio.wait_for(translation_queue.put(None), 5)
+                            await asyncio.wait_for(translation_done.wait(), 30)
                         await asyncio.wait_for(speaker_done.wait(), 30)
                         await send(*speakers.ready(), event)
                         return
                     await send(event, *speakers.ready())
+                    if translator is not None:
+                        await asyncio.wait_for(translation_queue.put(event), 5)
 
             try:
                 await supervise(send_audio(), send_results())
             finally:
                 speaker_task.cancel()
-                await asyncio.gather(speaker_task, return_exceptions=True)
+                translation_task.cancel()
+                await asyncio.gather(
+                    speaker_task, translation_task, return_exceptions=True
+                )
     except WebSocketDisconnect:
         pass
     except Exception as error:

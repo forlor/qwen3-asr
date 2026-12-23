@@ -72,6 +72,58 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         from torchcodec.decoders import AudioDecoder; \
         print('Verified cu129 torchcodec & vLLM AsyncLLM imports')"
 
+# 4) Isolated second virtualenv (/opt/venv-tts) for Fun-CosyVoice3-0.5B-2512 TTS subprocess.
+#    Placed after ASR layers so existing cu129 ASR/vLLM Docker build cache stays intact.
+ARG INSTALL_TTS=1
+ARG COSYVOICE_REPO=https://github.com/FunAudioLLM/CosyVoice.git
+RUN --mount=type=cache,target=/root/.cache/uv \
+    if [ "${INSTALL_TTS}" = "1" ]; then \
+        apt-get update && apt-get install -y --no-install-recommends git \
+        && rm -rf /var/lib/apt/lists/* \
+        && git clone --depth 1 --recursive "${COSYVOICE_REPO}" /opt/CosyVoice \
+        && uv venv /opt/venv-tts --python /usr/bin/python3 \
+        && uv pip install --python /opt/venv-tts/bin/python \
+            --index-strategy unsafe-best-match \
+            --extra-index-url https://download.pytorch.org/whl/cu129 \
+            "torch==2.13.0+cu129" \
+            "torchaudio==2.11.0+cu129" \
+            "fastapi==0.136.3" \
+            "uvicorn[standard]" \
+            "pydantic>=2.0" \
+            "numpy" \
+            "scipy" \
+            "soundfile" \
+            "librosa" \
+            "onnxruntime" \
+            "openai-whisper" \
+            "hyperpyyaml" \
+            "conformer" \
+            "diffusers" \
+            "hydra-core" \
+            "inflect" \
+            "lightning" \
+            "modelscope" \
+            "transformers==4.51.3" \
+            "wetext" \
+            "omegaconf" \
+            "einops" \
+            "x-transformers" \
+            "matplotlib" \
+            "gdown" \
+            "pyworld" \
+            "pyarrow" \
+            "rich" \
+            "wget" \
+            "pyyaml" \
+        && PYTHONPATH=/opt/CosyVoice:/opt/CosyVoice/third_party/Matcha-TTS \
+           /opt/venv-tts/bin/python -c "import torch, torchaudio, transformers, onnxruntime, hyperpyyaml; \
+           from cosyvoice.cli.cosyvoice import AutoModel; \
+           print('Verified /opt/venv-tts Fun-CosyVoice3 stack:', torch.__version__, 'CUDA', torch.version.cuda)"; \
+    fi
+
+ENV COSYVOICE_REPO_DIR=/opt/CosyVoice \
+    TTS_PYTHON=/opt/venv-tts/bin/python
+
 COPY app /app/app
 COPY deploy /app/deploy
 COPY start.py /app/start.py
