@@ -373,22 +373,27 @@ curl -X POST http://192.168.2.240:17003/v1/translate/batch \
   -d '{"texts": ["你好", "Good morning"], "source_lang": "auto", "target_lang": "auto"}'
 ```
 
-#### 2) 实时语音流式同步翻译（`WS /v1/stream`）
-在 WebSocket 握手 JSON 中增加 `translation` 字段即可在实时出字的同时异步推送译文（不阻塞 ASR 主流）：
+#### 2) 实时语音流式同步翻译与实时 TTS（`WS /v1/pipeline/stream` 或 `WS /v1/stream`）
+在 WebSocket 握手 JSON 中按需开关 `translation` 与 `tts`（均默认关闭，不阻塞 ASR 主流）：
 ```json
 {
   "context": "会议术语：AsrServe",
   "translation": {
     "enabled": true,
-    "source_lang": "auto",
-    "target_lang": "en",
+    "direction": "auto",
     "glossary": {"监区": "ward"}
+  },
+  "tts": {
+    "enabled": true,
+    "source": "auto",
+    "voice": "voice_xxxxxxxxxxxx",
+    "instruct": "语气自然沉稳",
+    "speed": 1.0,
+    "format": "pcm"
   }
 }
 ```
-服务端会持续推送草稿译文与句末定稿译文：
-* 草稿事件：`{"type": "translation_partial", "utterance": 0, "source_text": "...", "translated_text": "...", "source_lang": "zh", "target_lang": "en"}`
-* 定稿事件：`{"type": "translation_final", "utterance": 0, "source_text": "...", "translated_text": "...", "source_lang": "zh", "target_lang": "en"}`
+完整参数、事件结构以及离线一站式组合接口（`POST /v1/pipeline/offline`、`POST /v1/pipeline/jobs`）请直接参阅业务方专用接口文档 [docs/api-reference.md](api-reference.md)。
 
 ---
 

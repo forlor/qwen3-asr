@@ -30,6 +30,12 @@ async def stream(websocket: WebSocket):
     await handle_stream(websocket)
 
 
+@router.websocket("/v1/pipeline/stream")
+async def pipeline_stream(websocket: WebSocket):
+    """Composable realtime WebSocket: ASR + optional live translation + optional live TTS."""
+    await handle_stream(websocket)
+
+
 @router.websocket("/v1/realtime")
 async def openai_realtime(websocket: WebSocket):
     await handle_openai_realtime(websocket)

@@ -1,6 +1,7 @@
 """Fun-CosyVoice3-0.5B-2512 TTS service package."""
 
 from .client import TTSClient
+from .realtime_bridge import RealtimeTTSBridge
 from .service import (
     TTSService,
     get_tts_service,
@@ -12,6 +13,7 @@ from .service import (
 )
 
 __all__ = [
+    "RealtimeTTSBridge",
     "TTSClient",
     "TTSService",
     "get_tts_service",

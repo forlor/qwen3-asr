@@ -33,10 +33,21 @@ class StreamTranslationConfig(BaseModel):
     glossary: dict[str, str] = Field(default_factory=dict)
 
 
+class StreamTTSConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    enabled: bool = False
+    source: Literal["auto", "translated", "asr"] = "auto"
+    voice: Optional[str] = None
+    instruct: str = Field(default="", max_length=500)
+    speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    format: Literal["pcm", "wav"] = "pcm"
+
+
 class StreamConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     context: str = Field(default="", max_length=MAX_CONTEXT_CHARACTERS)
     translation: Optional[StreamTranslationConfig] = None
+    tts: Optional[StreamTTSConfig] = None
 
     def upstream_payload(self) -> dict[str, str]:
         """Strip gateway-only fields before sending to the private R2T2 engine."""

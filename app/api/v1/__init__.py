@@ -20,6 +20,7 @@ from .jobs import router as jobs_router
 from .translate import router as translate_router
 from .tts import router as tts_router
 from .voices import router as voices_router
+from .pipeline import router as pipeline_router
 
 api_router = APIRouter()
 
@@ -40,6 +41,9 @@ api_router.include_router(tts_router)
 
 # 音色库与双人谈话音色提取 API
 api_router.include_router(voices_router)
+
+# 离线/异步可组合一站式流水线 API（ASR + 可选翻译 + 可选 TTS）
+api_router.include_router(pipeline_router)
 
 
 def _safe_job_stats() -> dict[str, int]:

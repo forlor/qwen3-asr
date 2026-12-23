@@ -161,9 +161,12 @@ class AsyncJobManager:
         response_format: ResponseFormat = ResponseFormat.VERBOSE_JSON,
         language: Optional[str] = None,
         webhook_url: Optional[str] = None,
+        pipeline: Optional[dict[str, Any]] = None,
+        tts_prompt_audio: Any = None,
     ) -> JobRecord:
         job_id = f"job-{uuid.uuid4().hex[:16]}"
         staged_path: Optional[str] = None
+        staged_prompt_path: Optional[str] = None
         if audio_file is not None:
             temp_path, _ = await save_upload_file_to_temp_file(
                 audio_file, target_dir=str(self.inputs_dir)
@@ -175,17 +178,38 @@ class AsyncJobManager:
             if not filename:
                 filename = getattr(audio_file, "filename", None)
 
+        if tts_prompt_audio is not None:
+            try:
+                p_temp, _ = await save_upload_file_to_temp_file(
+                    tts_prompt_audio, target_dir=str(self.inputs_dir)
+                )
+                p_suffix = Path(p_temp).suffix or ".wav"
+                p_target = self.inputs_dir / f"{job_id}_prompt{p_suffix}"
+                os.replace(p_temp, p_target)
+                staged_prompt_path = str(p_target)
+            except BaseException:
+                if staged_path:
+                    cleanup_temp_file(staged_path)
+                raise
+
+        job_options: dict[str, Any] = {
+            "hotwords": hotwords,
+            "enable_speaker_diarization": enable_speaker_diarization,
+            "word_timestamps": word_timestamps,
+        }
+        if pipeline is not None:
+            pipeline_cfg = dict(pipeline)
+            if staged_prompt_path:
+                pipeline_cfg["tts_prompt_wav_path"] = staged_prompt_path
+            job_options["pipeline"] = pipeline_cfg
+
         try:
             record = self.store.create_job(
                 job_id=job_id,
                 filename=filename,
                 audio_address=None if staged_path else audio_address,
                 input_path=staged_path,
-                options={
-                    "hotwords": hotwords,
-                    "enable_speaker_diarization": enable_speaker_diarization,
-                    "word_timestamps": word_timestamps,
-                },
+                options=job_options,
                 response_format=response_format.value,
                 language=language,
                 webhook_url=webhook_url,
@@ -193,10 +217,24 @@ class AsyncJobManager:
         except BaseException:
             if staged_path:
                 cleanup_temp_file(staged_path)
+            if staged_prompt_path:
+                cleanup_temp_file(staged_prompt_path)
             raise
 
         self._wakeup.set()
         return record
+
+    def get_job_audio_path(self, job_id: str) -> Optional[tuple[str, str]]:
+        """Locate synthesized TTS audio file for a completed pipeline job."""
+        for ext, media_type in (
+            ("wav", "audio/wav"),
+            ("mp3", "audio/mpeg"),
+            ("pcm", "audio/pcm"),
+        ):
+            candidate = self.results_dir / f"{job_id}.tts.{ext}"
+            if candidate.is_file():
+                return str(candidate), media_type
+        return None
 
     def get_job(self, job_id: str) -> Optional[JobRecord]:
         return self.store.get_job(job_id)
@@ -237,6 +275,12 @@ class AsyncJobManager:
                 cleanup_temp_file(deleted.input_path)
             if deleted.result_path:
                 cleanup_temp_file(deleted.result_path)
+            audio_info = self.get_job_audio_path(job_id)
+            if audio_info is not None:
+                cleanup_temp_file(audio_info[0])
+            pipeline_cfg = deleted.options.get("pipeline")
+            if isinstance(pipeline_cfg, dict) and pipeline_cfg.get("tts_prompt_wav_path"):
+                cleanup_temp_file(str(pipeline_cfg["tts_prompt_wav_path"]))
         return {"job_id": job_id, "action": "deleted", "status": "deleted"}
 
     def run_cleanup_once(self, *, now: Optional[float] = None) -> dict[str, int]:
@@ -327,7 +371,14 @@ class AsyncJobManager:
 
         transcription_service = get_offline_transcription_service()
         inference_task: Optional[asyncio.Task[Any]] = None
+        pipeline_cfg = job.options.get("pipeline")
+        prompt_wav_to_cleanup: Optional[str] = (
+            str(pipeline_cfg.get("tts_prompt_wav_path"))
+            if isinstance(pipeline_cfg, dict) and pipeline_cfg.get("tts_prompt_wav_path")
+            else None
+        )
         try:
+            asr_started = time.perf_counter()
             inference_task = await transcription_service.start_transcription(
                 audio_data=None,
                 uploaded_path=job.input_path,
@@ -346,19 +397,63 @@ class AsyncJobManager:
             )
             self._active_tasks[job_id] = inference_task
             asr_result = await inference_task
+            asr_elapsed_ms = (time.perf_counter() - asr_started) * 1000.0
 
             # If cancelled right as it finished, do not overwrite cancelled state.
             latest = self.store.get_job(job_id)
             if latest is None or latest.status == "cancelled":
                 return
 
-            fmt = ResponseFormat(job.response_format)
-            payload, _, _ = build_transcription_payload(
-                response_format=fmt,
-                asr_result=asr_result,
-                audio_duration=asr_result.duration,
-                language=job.language,
-            )
+            if isinstance(pipeline_cfg, dict):
+                from app.services.pipeline import run_post_asr_pipeline
+
+                asr_payload, _, _ = build_transcription_payload(
+                    response_format=ResponseFormat.VERBOSE_JSON,
+                    asr_result=asr_result,
+                    audio_duration=asr_result.duration,
+                    language=job.language,
+                )
+                tts_fmt = str(pipeline_cfg.get("tts_response_format") or "wav").lower()
+                enable_tts = bool(pipeline_cfg.get("enable_tts", False))
+                audio_out_path = (
+                    str(self.results_dir / f"{job_id}.tts.{tts_fmt}")
+                    if enable_tts
+                    else None
+                )
+                payload, _, _ = await run_post_asr_pipeline(
+                    asr_payload=asr_payload,
+                    asr_elapsed_ms=asr_elapsed_ms,
+                    enable_translation=bool(pipeline_cfg.get("enable_translation", False)),
+                    translation_direction=str(
+                        pipeline_cfg.get("translation_direction") or "auto"
+                    ),
+                    translation_glossary=pipeline_cfg.get("translation_glossary") or {},
+                    translation_context=str(pipeline_cfg.get("translation_context") or ""),
+                    translate_segments=bool(pipeline_cfg.get("translate_segments", True)),
+                    enable_tts=enable_tts,
+                    tts_source=str(pipeline_cfg.get("tts_source") or "auto"),
+                    tts_voice=pipeline_cfg.get("tts_voice"),
+                    tts_prompt_wav_path=prompt_wav_to_cleanup,
+                    tts_prompt_text=str(pipeline_cfg.get("tts_prompt_text") or ""),
+                    tts_instruct=str(pipeline_cfg.get("tts_instruct") or ""),
+                    tts_speed=float(pipeline_cfg.get("tts_speed", 1.0)),
+                    tts_response_format=tts_fmt,
+                    audio_output_path=audio_out_path,
+                    audio_url=f"/v1/pipeline/jobs/{job_id}/audio" if enable_tts else None,
+                    include_audio_base64=False,
+                    progress_callback=lambda st, pct: self.store.update_progress(
+                        job_id, st, pct
+                    ),
+                )
+            else:
+                fmt = ResponseFormat(job.response_format)
+                payload, _, _ = build_transcription_payload(
+                    response_format=fmt,
+                    asr_result=asr_result,
+                    audio_duration=asr_result.duration,
+                    language=job.language,
+                )
+
             result_path = str(self.results_dir / f"{job_id}.json")
             with open(result_path, "w", encoding="utf-8") as fh:
                 json.dump(payload, fh, ensure_ascii=False)
@@ -383,6 +478,8 @@ class AsyncJobManager:
             self._active_tasks.pop(job_id, None)
             if job.input_path and os.path.exists(job.input_path):
                 cleanup_temp_file(job.input_path)
+            if prompt_wav_to_cleanup and os.path.exists(prompt_wav_to_cleanup):
+                cleanup_temp_file(prompt_wav_to_cleanup)
 
     def _enqueue_webhook(self, record: JobRecord, *, payload: Any) -> None:
         """Enqueue webhook delivery asynchronously so ASR workers never block on callbacks."""
