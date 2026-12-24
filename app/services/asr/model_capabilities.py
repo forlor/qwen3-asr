@@ -74,7 +74,14 @@ def get_tts_model_asset() -> ModelAsset:
     return ModelAsset(
         model_id=TTS_MODEL_ID,
         description="Fun-CosyVoice3-0.5B-2512 TTS",
-        required_patterns=("cosyvoice3.yaml", "llm.pt", "flow.pt", "hift.pt"),
+        required_patterns=(
+            "cosyvoice3.yaml",
+            "llm.pt",
+            "flow.pt",
+            "hift.pt",
+            "campplus.onnx",
+            "speech_tokenizer_v3.onnx",
+        ),
         min_total_size_bytes=500_000_000,
         local_dir=settings.TTS_MODEL_PATH,
         hub="modelscope",

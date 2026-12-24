@@ -203,14 +203,16 @@ def services() -> list[Service]:
     if _tts_enabled():
         tts_env = dict(os.environ)
         tts_env.pop("PYTHONHOME", None)
-        tts_env.update(
-            {
-                "PYTHONPATH": repo_root,
-                "COSYVOICE_REPO_DIR": os.environ.get(
-                    "COSYVOICE_REPO_DIR", "/opt/CosyVoice"
-                ),
-            }
-        )
+        tts_updates = {
+            "PYTHONPATH": repo_root,
+            "COSYVOICE_REPO_DIR": os.environ.get(
+                "COSYVOICE_REPO_DIR", "/opt/CosyVoice"
+            ),
+        }
+        wetext_cache = os.environ.get("TTS_MODELSCOPE_CACHE", "/opt/wetext-cache")
+        if wetext_cache and Path(wetext_cache).is_dir():
+            tts_updates["MODELSCOPE_CACHE"] = wetext_cache
+        tts_env.update(tts_updates)
         api_env["TTS_URL"] = "http://127.0.0.1:8003"
         result.append(
             Service(

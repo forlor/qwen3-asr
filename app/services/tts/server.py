@@ -69,6 +69,33 @@ def _tensor_to_pcm16_bytes(speech: Any) -> bytes:
     return (clipped * 32767.0).astype("<i2").tobytes()
 
 
+def _enable_offline_modelscope_cache_if_needed() -> None:
+    """Force ModelScope snapshot_download(local_files_only=True) when offline & cached."""
+    if os.getenv("HF_HUB_OFFLINE", "").strip().lower() not in {"1", "true", "yes", "on"}:
+        return
+    cache_root = os.getenv("MODELSCOPE_CACHE", "").strip()
+    if not cache_root or not os.path.isdir(cache_root):
+        return
+    try:
+        import modelscope
+        import modelscope.hub.snapshot_download as ms_snap_mod
+
+        orig_snap = ms_snap_mod.snapshot_download
+        if getattr(orig_snap, "_asrserve_offline_wrapped", False):
+            return
+
+        def _offline_snapshot_download(*args, **kwargs):
+            kwargs.setdefault("local_files_only", True)
+            return orig_snap(*args, **kwargs)
+
+        _offline_snapshot_download._asrserve_offline_wrapped = True  # type: ignore[attr-defined]
+        ms_snap_mod.snapshot_download = _offline_snapshot_download
+        if hasattr(modelscope, "snapshot_download"):
+            modelscope.snapshot_download = _offline_snapshot_download
+    except Exception as exc:
+        logger.debug("Skipped offline ModelScope wrapper: %s", exc)
+
+
 class CosyVoice3Engine:
     """Wraps Fun-CosyVoice3-0.5B-2512 with serialized GPU access and VRAM budget cap."""
 
@@ -106,6 +133,9 @@ class CosyVoice3Engine:
         except Exception as exc:
             logger.warning("Skipping TTS VRAM budget cap: %s", exc)
 
+        # Prevent wetext from querying modelscope.cn over the internet in air-gapped offline mode.
+        _enable_offline_modelscope_cache_if_needed()
+
         # CosyVoice3 uses AutoModel (cosyvoice.cli.cosyvoice.AutoModel).
         from cosyvoice.cli.cosyvoice import AutoModel  # type: ignore[import-not-found]
 
@@ -119,6 +149,31 @@ class CosyVoice3Engine:
             time.perf_counter() - started,
             self.sample_rate,
         )
+
+    def _prepare_prompt_wav(self, prompt_wav_path: str) -> tuple[str, Optional[str]]:
+        """Ensure prompt WAV is mono WAV >= self.sample_rate so CosyVoice load_wav never asserts."""
+        try:
+            import soundfile as sf
+
+            info = sf.info(prompt_wav_path)
+            if (
+                info.format == "WAV"
+                and info.channels == 1
+                and info.samplerate >= self.sample_rate
+            ):
+                return prompt_wav_path, None
+            import librosa
+
+            audio, _ = librosa.load(prompt_wav_path, sr=self.sample_rate, mono=True)
+            with tempfile.NamedTemporaryFile(
+                delete=False, suffix=".wav"
+            ) as tmp:
+                temp_path = tmp.name
+            sf.write(temp_path, audio, self.sample_rate, subtype="PCM_16")
+            return temp_path, temp_path
+        except Exception as exc:
+            logger.debug("Prompt WAV pre-check skipped (%s): %s", prompt_wav_path, exc)
+            return prompt_wav_path, None
 
     def synthesize_pcm_chunks(
         self,
@@ -139,36 +194,46 @@ class CosyVoice3Engine:
         except Exception:
             ctx = nullcontext()
 
-        with self._lock, ctx:
-            if cancel_event is not None and cancel_event.is_set():
-                return
-            instruct = _format_cosyvoice3_instruct(req.instruct)
-            if instruct:
-                # Clone timbre from prompt_wav_path + control emotion/intonation/dialect via instruct!
-                generator = self._model.inference_instruct2(
-                    req.text,
-                    instruct,
-                    req.prompt_wav_path,
-                    stream=req.stream,
-                    speed=req.speed,
-                )
-            else:
-                prompt_text = _format_cosyvoice3_prompt_text(req.prompt_text)
-                generator = self._model.inference_zero_shot(
-                    req.text,
-                    prompt_text,
-                    req.prompt_wav_path,
-                    stream=req.stream,
-                    speed=req.speed,
-                )
-
-            for item in generator:
+        effective_prompt_wav, temp_prompt_wav = self._prepare_prompt_wav(
+            req.prompt_wav_path
+        )
+        try:
+            with self._lock, ctx:
                 if cancel_event is not None and cancel_event.is_set():
-                    break
-                speech = item["tts_speech"] if isinstance(item, dict) else item
-                pcm = _tensor_to_pcm16_bytes(speech)
-                if pcm:
-                    yield pcm
+                    return
+                instruct = _format_cosyvoice3_instruct(req.instruct)
+                if instruct:
+                    # Clone timbre from prompt_wav_path + control emotion/intonation/dialect via instruct!
+                    generator = self._model.inference_instruct2(
+                        req.text,
+                        instruct,
+                        effective_prompt_wav,
+                        stream=req.stream,
+                        speed=req.speed,
+                    )
+                else:
+                    prompt_text = _format_cosyvoice3_prompt_text(req.prompt_text)
+                    generator = self._model.inference_zero_shot(
+                        req.text,
+                        prompt_text,
+                        effective_prompt_wav,
+                        stream=req.stream,
+                        speed=req.speed,
+                    )
+
+                for item in generator:
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    speech = item["tts_speech"] if isinstance(item, dict) else item
+                    pcm = _tensor_to_pcm16_bytes(speech)
+                    if pcm:
+                        yield pcm
+        finally:
+            if temp_prompt_wav and os.path.exists(temp_prompt_wav):
+                try:
+                    os.remove(temp_prompt_wav)
+                except OSError:
+                    pass
 
     def shutdown(self) -> None:
         with self._lock:

@@ -96,7 +96,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
             "scipy" \
             "soundfile" \
             "librosa" \
-            "onnxruntime" \
+            "onnx" \
+            "onnxruntime-gpu" \
+            "protobuf" \
+            "networkx" \
             "openai-whisper" \
             "hyperpyyaml" \
             "conformer" \
@@ -118,16 +121,25 @@ RUN --mount=type=cache,target=/root/.cache/uv \
             "wget" \
             "pyyaml" \
         && uv pip check --python /opt/venv-tts/bin/python \
-        && PYTHONPATH=/opt/CosyVoice:/opt/CosyVoice/third_party/Matcha-TTS \
-           /opt/venv-tts/bin/python -c "import torch, torchaudio, transformers, onnxruntime, hyperpyyaml, pkg_resources, pyworld, wetext; \
+        && mkdir -p /opt/wetext-cache \
+        && MODELSCOPE_CACHE=/opt/wetext-cache PYTHONPATH=/opt/CosyVoice:/opt/CosyVoice/third_party/Matcha-TTS \
+           /opt/venv-tts/bin/python -c "import tempfile, numpy as np, soundfile as sf, torch, torchaudio, transformers, onnxruntime as ort, hyperpyyaml, pkg_resources, pyworld, wetext; \
            from torchcodec.decoders import AudioDecoder; \
            from cosyvoice.cli.cosyvoice import AutoModel; \
            import cosyvoice.dataset.processor, cosyvoice.cli.frontend, cosyvoice.cli.model, matcha.models.components.flow_matching; \
-           print('Verified /opt/venv-tts Fun-CosyVoice3 stack:', torch.__version__, 'CUDA', torch.version.cuda)"; \
+           zh = wetext.Normalizer(lang='zh', operator='tn', remove_erhua=False); \
+           en = wetext.Normalizer(lang='en', operator='tn'); \
+           assert '十二' in zh.normalize('12'); \
+           assert 'one' in en.normalize('1').lower(); \
+           p = tempfile.NamedTemporaryFile(suffix='.wav', delete=False); p.close(); \
+           sf.write(p.name, np.zeros(2400, dtype=np.float32), 24000); \
+           w, sr = torchaudio.load(p.name); assert sr == 24000; \
+           print('Verified /opt/venv-tts Fun-CosyVoice3 stack:', torch.__version__, 'CUDA', torch.version.cuda, 'ORT providers:', ort.get_available_providers())"; \
     fi
 
 ENV COSYVOICE_REPO_DIR=/opt/CosyVoice \
-    TTS_PYTHON=/opt/venv-tts/bin/python
+    TTS_PYTHON=/opt/venv-tts/bin/python \
+    TTS_MODELSCOPE_CACHE=/opt/wetext-cache
 
 COPY app /app/app
 COPY deploy /app/deploy

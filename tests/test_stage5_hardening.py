@@ -268,3 +268,65 @@ def test_queued_pipeline_job_cancel_cleans_prompt_audio(tmp_path: Path):
 def test_voice_service_uses_independent_voices_db_by_default():
     assert Path(settings.VOICE_DB_PATH).name == "voices.db"
     assert Path(settings.VOICE_DB_PATH) != Path(settings.JOB_DB_PATH)
+
+
+def test_translation_provider_falls_back_when_chat_template_kwargs_rejected():
+    import httpx
+    from app.services.translation.base import TranslationRequest
+    from app.services.translation.openai_provider import OpenAICompatTranslationProvider
+
+    seen_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json as _json
+
+        payload = _json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(payload)
+        if "chat_template_kwargs" in payload:
+            return httpx.Response(
+                400, json={"error": "Extra inputs are not permitted: chat_template_kwargs"}
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "Qwen3.8-Flash",
+                "choices": [{"message": {"content": "Hello"}}],
+            },
+        )
+
+    provider = OpenAICompatTranslationProvider(
+        api_base="http://mock-llm:8020/v1",
+        api_key="dummy-key",
+        model="Qwen3.8-Flash",
+        disable_thinking=True,
+    )
+    provider._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    res = asyncio.run(
+        provider.translate(
+            TranslationRequest(text="你好", source_lang="zh", target_lang="en")
+        )
+    )
+    assert res.translated_text == "Hello"
+    assert len(seen_payloads) == 2
+    assert "chat_template_kwargs" in seen_payloads[0]
+    assert "chat_template_kwargs" not in seen_payloads[1]
+    assert provider._chat_template_kwargs_supported is False
+    asyncio.run(provider.aclose())
+
+
+def test_tts_prepare_prompt_wav_resamples_low_sr_to_engine_rate(tmp_path: Path):
+    from app.services.tts.server import CosyVoice3Engine
+
+    low_sr_wav = _make_wav(tmp_path / "low_16k.wav", seconds=1.0, sr=16000)
+    eng = CosyVoice3Engine(str(tmp_path))
+    eng.sample_rate = 24000
+    eff, tmp = eng._prepare_prompt_wav(str(low_sr_wav))
+    try:
+        info = sf.info(eff)
+        assert info.samplerate == 24000
+        assert info.channels == 1
+        assert tmp is not None
+    finally:
+        if tmp:
+            Path(tmp).unlink(missing_ok=True)
+

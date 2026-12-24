@@ -163,6 +163,7 @@ class OpenAICompatTranslationProvider(TranslationProvider):
         self._model = model
         self._timeout = timeout
         self._disable_thinking = disable_thinking
+        self._chat_template_kwargs_supported = True
         self._client: Optional[httpx.AsyncClient] = None
 
     def _get_client(self) -> httpx.AsyncClient:
@@ -254,10 +255,49 @@ class OpenAICompatTranslationProvider(TranslationProvider):
             "max_tokens": max_tokens,
             "stream": stream,
         }
-        if self.disable_thinking:
+        if self.disable_thinking and self._chat_template_kwargs_supported:
             # vLLM / SGLang Qwen3 & Qwen4 compatible thinking switch.
             payload["chat_template_kwargs"] = {"enable_thinking": False}
         return payload
+
+    @staticmethod
+    def _is_chat_template_kwargs_rejected(status_code: int, body_text: str) -> bool:
+        return status_code in (400, 422) and "chat_template_kwargs" in body_text
+
+    async def _post_chat_completions(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        max_tokens: int = 2048,
+        temperature: float = 0.1,
+    ) -> dict[str, Any]:
+        payload = self._build_payload(
+            messages, stream=False, max_tokens=max_tokens, temperature=temperature
+        )
+        client = self._get_client()
+        resp = await client.post(
+            self._endpoint(),
+            headers=self._headers(),
+            json=payload,
+            timeout=self.timeout,
+        )
+        if (
+            "chat_template_kwargs" in payload
+            and self._is_chat_template_kwargs_rejected(resp.status_code, resp.text)
+        ):
+            self._chat_template_kwargs_supported = False
+            payload.pop("chat_template_kwargs", None)
+            resp = await client.post(
+                self._endpoint(),
+                headers=self._headers(),
+                json=payload,
+                timeout=self.timeout,
+            )
+        if resp.status_code >= 400:
+            raise DefaultServerErrorException(
+                f"Translation upstream returned HTTP {resp.status_code}: {resp.text[:300]}"
+            )
+        return resp.json()
 
     async def translate(self, request: TranslationRequest) -> TranslationResult:
         src_lang, tgt_lang = resolve_language_pair(
@@ -276,20 +316,8 @@ class OpenAICompatTranslationProvider(TranslationProvider):
         messages = build_translation_messages(
             request, source_lang=src_lang, target_lang=tgt_lang
         )
-        payload = self._build_payload(messages, stream=False)
         started = time.perf_counter()
-        client = self._get_client()
-        resp = await client.post(
-            self._endpoint(),
-            headers=self._headers(),
-            json=payload,
-            timeout=self.timeout,
-        )
-        if resp.status_code >= 400:
-            raise DefaultServerErrorException(
-                f"Translation upstream returned HTTP {resp.status_code}: {resp.text[:300]}"
-            )
-        data = resp.json()
+        data = await self._post_chat_completions(messages)
 
         choices = data.get("choices") or []
         if not choices:
@@ -323,40 +351,53 @@ class OpenAICompatTranslationProvider(TranslationProvider):
         payload = self._build_payload(messages, stream=True)
         think_filter = _ThinkTagStreamFilter()
         client = self._get_client()
-        async with client.stream(
-            "POST",
-            self._endpoint(),
-            headers=self._headers(),
-            json=payload,
-            timeout=self.timeout,
-        ) as resp:
-            if resp.status_code >= 400:
-                body = await resp.aread()
-                raise DefaultServerErrorException(
-                    f"Translation upstream returned HTTP {resp.status_code}: {body.decode(errors='ignore')[:300]}"
-                )
-            async for line in resp.aiter_lines():
-                if not line or not line.startswith("data:"):
-                    continue
-                chunk_str = line[5:].strip()
-                if chunk_str == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(chunk_str)
-                except json.JSONDecodeError:
-                    continue
-                choices = chunk.get("choices") or []
-                if not choices:
-                    continue
-                delta = choices[0].get("delta", {}).get("content")
-                if not delta:
-                    continue
-                piece = think_filter.feed(str(delta))
-                if piece:
-                    yield piece
-            tail = think_filter.flush()
-            if tail:
-                yield tail
+        for attempt in range(2):
+            async with client.stream(
+                "POST",
+                self._endpoint(),
+                headers=self._headers(),
+                json=payload,
+                timeout=self.timeout,
+            ) as resp:
+                if resp.status_code >= 400:
+                    body = await resp.aread()
+                    body_text = body.decode(errors="ignore")
+                    if (
+                        attempt == 0
+                        and "chat_template_kwargs" in payload
+                        and self._is_chat_template_kwargs_rejected(
+                            resp.status_code, body_text
+                        )
+                    ):
+                        self._chat_template_kwargs_supported = False
+                        payload.pop("chat_template_kwargs", None)
+                        continue
+                    raise DefaultServerErrorException(
+                        f"Translation upstream returned HTTP {resp.status_code}: {body_text[:300]}"
+                    )
+                async for line in resp.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    chunk_str = line[5:].strip()
+                    if chunk_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(chunk_str)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta", {}).get("content")
+                    if not delta:
+                        continue
+                    piece = think_filter.feed(str(delta))
+                    if piece:
+                        yield piece
+                tail = think_filter.flush()
+                if tail:
+                    yield tail
+                return
 
     async def complete_json(
         self, *, system_prompt: str, user_prompt: str, max_tokens: int = 1024
@@ -365,21 +406,9 @@ class OpenAICompatTranslationProvider(TranslationProvider):
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
-        payload = self._build_payload(
-            messages, stream=False, max_tokens=max_tokens, temperature=0.0
+        data = await self._post_chat_completions(
+            messages, max_tokens=max_tokens, temperature=0.0
         )
-        client = self._get_client()
-        resp = await client.post(
-            self._endpoint(),
-            headers=self._headers(),
-            json=payload,
-            timeout=self.timeout,
-        )
-        if resp.status_code >= 400:
-            raise DefaultServerErrorException(
-                f"LLM upstream returned HTTP {resp.status_code}: {resp.text[:300]}"
-            )
-        data = resp.json()
         choices = data.get("choices") or []
         if not choices:
             raise DefaultServerErrorException("LLM upstream returned empty choices")
