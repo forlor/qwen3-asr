@@ -87,6 +87,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
             --extra-index-url https://download.pytorch.org/whl/cu129 \
             "torch==2.13.0+cu129" \
             "torchaudio==2.11.0+cu129" \
+            "torchcodec==0.16.0+cu129" \
+            "setuptools<81" \
             "fastapi==0.136.3" \
             "uvicorn[standard]" \
             "pydantic>=2.0" \
@@ -115,9 +117,12 @@ RUN --mount=type=cache,target=/root/.cache/uv \
             "rich" \
             "wget" \
             "pyyaml" \
+        && uv pip check --python /opt/venv-tts/bin/python \
         && PYTHONPATH=/opt/CosyVoice:/opt/CosyVoice/third_party/Matcha-TTS \
-           /opt/venv-tts/bin/python -c "import torch, torchaudio, transformers, onnxruntime, hyperpyyaml; \
+           /opt/venv-tts/bin/python -c "import torch, torchaudio, transformers, onnxruntime, hyperpyyaml, pkg_resources, pyworld, wetext; \
+           from torchcodec.decoders import AudioDecoder; \
            from cosyvoice.cli.cosyvoice import AutoModel; \
+           import cosyvoice.dataset.processor, cosyvoice.cli.frontend, cosyvoice.cli.model, matcha.models.components.flow_matching; \
            print('Verified /opt/venv-tts Fun-CosyVoice3 stack:', torch.__version__, 'CUDA', torch.version.cuda)"; \
     fi
 
