@@ -39,13 +39,14 @@ from .store import SQLiteVoiceStore, VoiceExtractionRecord, VoiceRecord
 logger = logging.getLogger(__name__)
 
 
-def _default_transcribe_clip(wav_path: str) -> str:
+def _default_transcribe_clip(wav_path: str, language: str = "zh") -> str:
     """Transcribe a short 3-10s reference clip via local R2T2 + punctuation."""
     from app.services.asr.punctuation import restore_punctuation
     from app.services.realtime.client import transcribe_segment
 
     audio, _ = librosa.load(wav_path, sr=16000, mono=True)
-    raw = transcribe_segment(audio, "")
+    context = f"Languages: {language.strip()}" if language and language.strip() != "auto" else ""
+    raw = transcribe_segment(audio, context)
     if not raw:
         return ""
     punctuated = restore_punctuation([raw])
@@ -62,7 +63,10 @@ def _convert_to_24k_mono_wav(src_path: str, dst_path: str) -> float:
 
 
 def _run_segments_with_existing_diarization(
-    engine: Any, normalized_path: str, diarization: DiarizationResult
+    engine: Any,
+    normalized_path: str,
+    diarization: DiarizationResult,
+    hotwords: str = "Languages: zh",
 ) -> list[dict[str, Any]]:
     """Transcribe a normalized mono recording reusing an existing Nemotron diarization pass."""
     Path(settings.TEMP_DIR).mkdir(parents=True, exist_ok=True)
@@ -76,7 +80,7 @@ def _run_segments_with_existing_diarization(
         )
         seg_results = engine.transcribe_segments(
             segments,
-            hotwords="",
+            hotwords=hotwords,
             sample_rate=16000,
             word_timestamps=True,
         )

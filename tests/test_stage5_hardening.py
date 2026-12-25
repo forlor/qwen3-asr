@@ -330,3 +330,30 @@ def test_tts_prepare_prompt_wav_resamples_low_sr_to_engine_rate(tmp_path: Path):
         if tmp:
             Path(tmp).unlink(missing_ok=True)
 
+
+def test_find_best_solo_interval_bridges_natural_breath_pauses():
+    from app.services.voices.extractor import find_best_solo_interval
+
+    sr = 16000
+    duration_sec = 10.0
+    frame_sec = 0.01
+    t = np.linspace(0, duration_sec, int(duration_sec * sr), endpoint=False, dtype=np.float32)
+    audio = (0.2 * (0.5 + 0.5 * np.sin(2 * np.pi * 3 * t)) * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+
+    probs = np.zeros((1000, 8), dtype=np.float32)
+    # 3.4s speech + 0.30s breath pause (other speaker silent!) + 3.5s speech => total ~7.2s solo
+    probs[100:440, 0] = 0.95
+    probs[440:470, 0] = 0.20  # natural 0.30s pause
+    probs[470:820, 0] = 0.95
+
+    solo = find_best_solo_interval(
+        probabilities=probs,
+        frame_seconds=frame_sec,
+        speaker_col=0,
+        audio=audio,
+        sample_rate=sr,
+    )
+    assert solo is not None
+    assert solo.duration_sec >= 6.5
+    assert solo.max_other_prob <= 0.10
+

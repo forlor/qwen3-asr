@@ -57,7 +57,10 @@ class SpeechRequest(BaseModel):
     instruct: str = Field(
         default="",
         max_length=500,
-        description="自然语言情感/语调/方言提示词，如 '语气沉稳克制、语速适中' 或 '用四川话说'",
+        description=(
+            "可选自然语言控制提示词（留空走 zero-shot 原汁原味复刻参考音频语气/方言/语速；"
+            "仅在需显式切换方言或强情感时填写，如 '用四川话说' 或 '语气严厉严肃'）"
+        ),
     )
     speed: float = Field(default=1.0, ge=0.5, le=2.0, description="语速倍率 (0.5-2.0)")
     response_format: str = Field(

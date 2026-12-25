@@ -146,7 +146,8 @@ def find_best_solo_interval(
         (0.75, 0.15, min(3.0, min_sec)),
         (0.60, 0.25, min(2.0, min_sec)),
     ]
-    max_gap_frames = max(1, int(round(0.15 / frame_seconds)))
+    # Bridge brief breath/clause pauses up to 0.45s as long as other speakers are silent.
+    max_gap_frames = max(1, int(round(0.45 / frame_seconds)))
     hop_frames = max(1, int(round(0.5 / frame_seconds)))
 
     best: Optional[SoloClipCandidate] = None
@@ -250,10 +251,11 @@ def crop_audio_clip(
     if clip.size == 0:
         raise ValueError(f"Cropped audio clip is empty ({start_sec}s - {end_sec}s)")
 
-    # Peak-normalize gently if overly quiet while avoiding clipping.
+    # Normalize gently (cap gain at 4x) so quiet room hum isn't over-amplified into CosyVoice3 prompts.
     peak = float(np.max(np.abs(clip)))
-    if 0.001 < peak < 0.25:
-        clip = np.clip(clip * (0.6 / peak), -0.98, 0.98)
+    if 0.005 < peak < 0.20:
+        gain = min(4.0, 0.35 / peak)
+        clip = np.clip(clip * gain, -0.95, 0.95)
 
     sf.write(dest_path, clip, target_sr, subtype="PCM_16")
     return round(len(clip) / target_sr, 3)

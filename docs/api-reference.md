@@ -94,7 +94,7 @@
 | `tts.enabled` | boolean | 否 | `false` | 是否开启实时语音合成（每句定稿自动合成并推送音频） |
 | `tts.source` | string | 否 | `"auto"` | 合成文本来源：`"auto"`（开翻译时合成译文，否则合成 ASR 原文）/ `"translated"` / `"asr"` |
 | `tts.voice` | string | 否 | 服务端默认音色 | 音色库已注册的 `voice_id`（不填需服务端已配置 `TTS_DEFAULT_VOICE`） |
-| `tts.instruct` | string | 否 | `""` | 自然语调/情感/方言提示词（如 `"语气诚恳克制"`、`"用四川话说"`） |
+| `tts.instruct` | string | 否 | `""` | 控制提示词：**留空 `""` 时原汁原味复刻参考音色语气与方言**；需切换方言或强情绪时才传（如 `"用四川话说"`） |
 | `tts.speed` | float | 否 | `1.0` | 语速倍率（`0.5 ~ 2.0`） |
 | `tts.format` | string | 否 | `"pcm"` | 推送音频格式：`"pcm"`（24kHz 单声道 16bit 流式分片）/ `"wav"`（每句完整 WAV） |
 
