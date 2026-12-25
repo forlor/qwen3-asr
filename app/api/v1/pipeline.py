@@ -105,9 +105,12 @@ async def pipeline_offline(
         default=None, description="可选参考音频文本（使用 tts_instruct 时可留空）"
     ),
     tts_instruct: str = Form(
-        default="", description="可选自然语调/情感/方言提示词，如 '语气沉稳克制'"
+        default="", description="可选控制提示词（留空走 zero-shot 原声语气；需换方言/强情绪时才填）"
     ),
     tts_speed: float = Form(default=1.0, ge=0.5, le=2.0),
+    tts_auto_prosody: bool = Form(
+        default=False, description="是否结合文本语义自动加 [breath]/[sigh]/<strong> 微动作标签"
+    ),
     tts_response_format: Literal["wav", "mp3", "pcm"] = Form(default="wav"),
     # 5. 返回模式
     return_mode: Literal["json", "audio"] = Form(
@@ -240,6 +243,7 @@ async def pipeline_offline(
             tts_prompt_text=tts_prompt_text or "",
             tts_instruct=tts_instruct,
             tts_speed=tts_speed,
+            tts_auto_prosody=tts_auto_prosody,
             tts_response_format=tts_response_format,
             include_audio_base64=(return_mode == "json"),
         )
@@ -309,6 +313,7 @@ async def create_pipeline_job(
     tts_prompt_text: Optional[str] = Form(default=None),
     tts_instruct: str = Form(default=""),
     tts_speed: float = Form(default=1.0, ge=0.5, le=2.0),
+    tts_auto_prosody: bool = Form(default=False),
     tts_response_format: Literal["wav", "mp3", "pcm"] = Form(default="wav"),
     webhook_url: Optional[str] = Form(default=None),
 ):
@@ -391,6 +396,7 @@ async def create_pipeline_job(
         "tts_prompt_text": tts_prompt_text or "",
         "tts_instruct": tts_instruct,
         "tts_speed": tts_speed,
+        "tts_auto_prosody": tts_auto_prosody,
         "tts_response_format": tts_response_format,
     }
 

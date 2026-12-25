@@ -63,6 +63,10 @@ class SpeechRequest(BaseModel):
         ),
     )
     speed: float = Field(default=1.0, ge=0.5, le=2.0, description="语速倍率 (0.5-2.0)")
+    auto_prosody: bool = Field(
+        default=False,
+        description="是否结合文本语义自动插入 [breath]/[sigh]/<strong> 等微动作标签（保持 zero-shot 原声语气，不覆盖音色）",
+    )
     response_format: str = Field(
         default="wav", description="输出音频格式: wav | mp3 | pcm"
     )
@@ -160,6 +164,7 @@ async def create_speech(request: Request, body: SpeechRequest):
                 prompt_text=prompt_text,
                 instruct=body.instruct,
                 speed=body.speed,
+                auto_prosody=body.auto_prosody,
             )
             resp = _stream_audio_response(
                 sample_rate=sample_rate,
@@ -176,6 +181,7 @@ async def create_speech(request: Request, body: SpeechRequest):
             instruct=body.instruct,
             speed=body.speed,
             response_format=fmt,
+            auto_prosody=body.auto_prosody,
         )
         return Response(
             content=audio_bytes,
@@ -211,6 +217,7 @@ async def clone_speech(
     prompt_text: Optional[str] = Form(default=None),
     instruct: str = Form(default=""),
     speed: float = Form(default=1.0, ge=0.5, le=2.0),
+    auto_prosody: bool = Form(default=False),
     response_format: str = Form(default="wav"),
     stream: bool = Form(default=False),
 ):
@@ -263,6 +270,7 @@ async def clone_speech(
                 prompt_text=resolved_prompt_text,
                 instruct=instruct,
                 speed=speed,
+                auto_prosody=auto_prosody,
             )
             transferred_cleanup = True
             return _stream_audio_response(
@@ -279,6 +287,7 @@ async def clone_speech(
             instruct=instruct,
             speed=speed,
             response_format=fmt,
+            auto_prosody=auto_prosody,
         )
         return Response(
             content=audio_bytes,
@@ -325,6 +334,7 @@ async def tts_stream_ws(websocket: WebSocket):
         voice_id = init_payload.get("voice")
         default_instruct = str(init_payload.get("instruct") or "")
         default_speed = float(init_payload.get("speed") or 1.0)
+        default_auto_prosody = bool(init_payload.get("auto_prosody", False))
 
         resolved_id, prompt_wav_path, prompt_text = get_voice_service().resolve_voice(
             voice_id
@@ -362,12 +372,18 @@ async def tts_stream_ws(websocket: WebSocket):
                 if isinstance(msg, dict) and "speed" in msg
                 else default_speed
             )
+            auto_prosody = (
+                bool(msg["auto_prosody"])
+                if isinstance(msg, dict) and "auto_prosody" in msg
+                else default_auto_prosody
+            )
             sample_rate, pcm_iter = await tts_service.stream_pcm(
                 text=text,
                 prompt_wav_path=prompt_wav_path,
                 prompt_text=prompt_text,
                 instruct=instruct,
                 speed=speed,
+                auto_prosody=auto_prosody,
             )
             async for chunk in pcm_iter:
                 await websocket.send_bytes(chunk)

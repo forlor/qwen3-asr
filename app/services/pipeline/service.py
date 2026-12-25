@@ -46,6 +46,7 @@ async def run_post_asr_pipeline(
     tts_prompt_text: str = "",
     tts_instruct: str = "",
     tts_speed: float = 1.0,
+    tts_auto_prosody: bool = False,
     tts_response_format: str = "wav",
     audio_output_path: Optional[str] = None,
     audio_url: Optional[str] = None,
@@ -223,6 +224,7 @@ async def run_post_asr_pipeline(
                     instruct=tts_instruct,
                     speed=tts_speed,
                     response_format=clean_fmt,
+                    auto_prosody=tts_auto_prosody,
                 )
             )
             if audio_output_path:

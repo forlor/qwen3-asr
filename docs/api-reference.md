@@ -96,6 +96,7 @@
 | `tts.voice` | string | 否 | 服务端默认音色 | 音色库已注册的 `voice_id`（不填需服务端已配置 `TTS_DEFAULT_VOICE`） |
 | `tts.instruct` | string | 否 | `""` | 控制提示词：**留空 `""` 时原汁原味复刻参考音色语气与方言**；需切换方言或强情绪时才传（如 `"用四川话说"`） |
 | `tts.speed` | float | 否 | `1.0` | 语速倍率（`0.5 ~ 2.0`） |
+| `tts.auto_prosody` | boolean | 否 | `false` | 结合文本语义自动加 `[breath]`/`[sigh]`/`<strong>` 微动作标签（保持 `zero-shot` 原声自然度） |
 | `tts.format` | string | 否 | `"pcm"` | 推送音频格式：`"pcm"`（24kHz 单声道 16bit 流式分片）/ `"wav"`（每句完整 WAV） |
 
 #### 服务端推送事件一览
@@ -139,8 +140,9 @@
 | `tts_voice` | string | 否 | - | 已注册 `voice_id`（与 `tts_prompt_audio` 二选一，均不传走默认音色） |
 | `tts_prompt_audio` | File | 否 | - | 一次性参考音频（3~10s），免入库即时克隆音色 |
 | `tts_prompt_text` | string | 否 | - | 参考音频对应文本（填了 `tts_instruct` 时可留空） |
-| `tts_instruct` | string | 否 | `""` | 自然语调/情感/方言提示词 |
+| `tts_instruct` | string | 否 | `""` | 可选控制提示词（留空走 `zero-shot` 原声语气；需换方言/强情绪时才填） |
 | `tts_speed` | float | 否 | `1.0` | 语速倍率（`0.5 ~ 2.0`） |
+| `tts_auto_prosody` | bool | 否 | `false` | 是否结合文本语义自动插入 `[breath]`/`[sigh]`/`<strong>` 微动作标签（保持 `zero-shot`） |
 | `tts_response_format` | string | 否 | `"wav"` | `"wav"` / `"mp3"` / `"pcm"` |
 | `return_mode` | string | 否 | `"json"` | `"json"` 返回完整 JSON（含 `tts.audio_base64`）；`"audio"` 直接返回合成音频二进制流（需 `enable_tts=true`） |
 
@@ -287,19 +289,22 @@ curl -X POST http://<HOST>:17003/v1/pipeline/offline \
 ```json
 {
   "model": "fun-cosyvoice3",
-  "input": "报告警官，我一定认真遵守监规纪律。",
+  "input": "报告警官，这段时间我心里确实很愧疚，也认识到了自己的严重错误。",
   "voice": "voice_a1b2c3d4e5f6",
-  "instruct": "语气诚恳克制、语速略慢",
+  "instruct": "",
+  "auto_prosody": true,
   "speed": 1.0,
   "response_format": "wav",
   "stream": false
 }
 ```
+* `instruct` **留空 `""`**（推荐）：走 `zero-shot` 原汁原味复刻参考音频的说话语气、节奏和口音；仅在需强行切换方言或极端情绪时传标准指令（如 `"请用四川话表达。"`）。
+* `auto_prosody: true`：自动调用外接大模型在不改任何正文的前提下插入 `[breath]`、`[sigh]`、`[laughter]`、`<strong>...</strong>` 等微动作标签，增强真实语气起伏；业务方也可直接在 `input` 中手写上述标签（此时自动跳过 LLM 改写）。
 * `response_format`：`"wav"` / `"mp3"` / `"pcm"`（`stream: true` 时仅支持 `"pcm"` 或 `"wav"`）。
 * 响应返回二进制音频流，响应头含 `X-Audio-Sample-Rate`（`24000`）与 `X-Voice-ID`。
 
 #### 2) 即时零样本克隆合成（免入库）：`POST /v1/tts/clone`（`multipart/form-data`）
-表单字段：`text`（必填）、`prompt_audio`（必填，3~10s 参考音频）、`prompt_text`（选填，不填且未填 `instruct` 时自动用 R2T2 转写）、`instruct`（选填）、`speed`（默认 `1.0`）、`response_format`（`wav`/`mp3`/`pcm`）、`stream`（默认 `false`）。
+表单字段：`text`（必填）、`prompt_audio`（必填，3~10s 参考音频）、`prompt_text`（选填，不填且未填 `instruct` 时自动用 R2T2 转写）、`instruct`（选填）、`speed`（默认 `1.0`）、`auto_prosody`（默认 `false`）、`response_format`（`wav`/`mp3`/`pcm`）、`stream`（默认 `false`）。
 
 #### 3) 实时推流合成：`WS /v1/tts/stream`
 1. 握手 JSON：`{"voice": "voice_xxx", "instruct": "自然对话语气", "speed": 1.0}` → 收到 `{"type": "ready", "voice": "...", "sample_rate": 24000}`。

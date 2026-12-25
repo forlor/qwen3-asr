@@ -11,10 +11,12 @@ import wave
 from collections.abc import AsyncIterator
 from typing import Optional
 
+from app.core.config import settings
 from app.core.exceptions import DefaultServerErrorException, InvalidParameterException
 from app.core.metrics import get_metrics
 
 from .client import TTSClient
+from .prosody import annotate_inline_prosody, balance_strong_tags_across_chunks
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +76,7 @@ def split_tts_sentences(text: str, max_chars: int = 120) -> list[str]:
             current += part
     if current:
         chunks.append(current)
-    return chunks
+    return balance_strong_tags_across_chunks(chunks)
 
 
 def pcm16_to_wav_bytes(pcm: bytes, sample_rate: int = 24000) -> bytes:
@@ -168,8 +170,17 @@ class TTSService:
         prompt_text: str = "",
         instruct: str = "",
         speed: float = 1.0,
+        auto_prosody: Optional[bool] = None,
     ) -> tuple[int, AsyncIterator[bytes]]:
-        sentences = split_tts_sentences(text)
+        use_auto = (
+            settings.TTS_AUTO_PROSODY_DEFAULT
+            if auto_prosody is None
+            else bool(auto_prosody)
+        )
+        effective_text = (
+            await annotate_inline_prosody(text) if use_auto else text
+        )
+        sentences = split_tts_sentences(effective_text)
         if not sentences:
             raise InvalidParameterException("TTS input text is empty")
 
@@ -229,6 +240,7 @@ class TTSService:
         instruct: str = "",
         speed: float = 1.0,
         response_format: str = "wav",
+        auto_prosody: Optional[bool] = None,
     ) -> tuple[bytes, str, int]:
         fmt = (response_format or "wav").strip().lower()
         if fmt not in {"wav", "mp3", "pcm"}:
@@ -241,6 +253,7 @@ class TTSService:
             prompt_text=prompt_text,
             instruct=instruct,
             speed=speed,
+            auto_prosody=auto_prosody,
         )
         pcm_buf = bytearray()
         async for chunk in stream:

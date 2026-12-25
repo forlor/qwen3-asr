@@ -462,6 +462,9 @@ class AsyncJobManager:
                     tts_prompt_text=str(pipeline_cfg.get("tts_prompt_text") or ""),
                     tts_instruct=str(pipeline_cfg.get("tts_instruct") or ""),
                     tts_speed=float(pipeline_cfg.get("tts_speed", 1.0)),
+                    tts_auto_prosody=bool(
+                        pipeline_cfg.get("tts_auto_prosody", False)
+                    ),
                     tts_response_format=tts_fmt,
                     audio_output_path=audio_out_path,
                     audio_url=f"/v1/pipeline/jobs/{job_id}/audio" if enable_tts else None,

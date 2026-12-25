@@ -16,7 +16,8 @@ class SingleContainerTest(unittest.TestCase):
     def test_public_websocket_accepts_the_documented_base64_append_size(self):
         from app.services.realtime.openai_protocol import MAX_APPEND_BYTES
 
-        _, api = launcher.services()
+        with patch.dict(os.environ, {"ENABLE_TTS": "false"}):
+            _, api = launcher.services()
         limit = int(api.command[api.command.index("--ws-max-size") + 1])
         message = json.dumps(
             {
@@ -36,7 +37,8 @@ class SingleContainerTest(unittest.TestCase):
         )
 
     def test_one_interpreter_and_local_private_endpoint(self):
-        engine, api = launcher.services()
+        with patch.dict(os.environ, {"ENABLE_TTS": "false"}):
+            engine, api = launcher.services()
         self.assertEqual(engine.command[0], sys.executable)
         self.assertEqual(api.command[0], sys.executable)
         self.assertEqual(api.env["R2T2_URL"], "http://127.0.0.1:8001")
@@ -50,7 +52,10 @@ class SingleContainerTest(unittest.TestCase):
         self.assertIn("127.0.0.1", engine.command)
 
     def test_native_port_controls_api_and_health_only(self) -> None:
-        with patch.dict(os.environ, {"PORT": "17003"}):
+        with (
+            patch.dict(os.environ, {"PORT": "17003", "ENABLE_TTS": "false"}),
+            patch("dotenv.load_dotenv"),
+        ):
             engine, api = launcher.services()
             self.assertEqual(api.command[api.command.index("--port") + 1], "17003")
             self.assertEqual(api.url, "http://127.0.0.1:17003/health")
@@ -140,7 +145,8 @@ class SingleContainerTest(unittest.TestCase):
 
     def test_cpu_starts_both_services_without_cuda(self):
         with (
-            patch.dict(os.environ),
+            patch.dict(os.environ, {"ENABLE_TTS": "false"}),
+            patch("dotenv.load_dotenv"),
             patch("app.core.config.settings.DEVICE", "cpu"),
             patch("app.core.device.torch.cuda.is_available", return_value=False),
             patch.object(sys, "argv", ["start.py"]),

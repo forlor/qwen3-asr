@@ -96,6 +96,7 @@ async def handle_stream(websocket: WebSocket):
                 prompt_text=prompt_text,
                 instruct=config.tts.instruct,
                 speed=config.tts.speed,
+                auto_prosody=config.tts.auto_prosody,
                 audio_format=config.tts.format,
                 service=tts_service,
             )

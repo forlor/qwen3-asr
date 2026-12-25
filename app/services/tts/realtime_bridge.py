@@ -23,6 +23,7 @@ class RealtimeTTSBridge:
         prompt_text: str = "",
         instruct: str = "",
         speed: float = 1.0,
+        auto_prosody: bool = False,
         audio_format: str = "pcm",
         service: Optional[TTSService] = None,
     ) -> None:
@@ -31,6 +32,7 @@ class RealtimeTTSBridge:
         self.prompt_text = prompt_text
         self.instruct = instruct
         self.speed = speed
+        self.auto_prosody = auto_prosody
         self.audio_format = (audio_format or "pcm").strip().lower()
         self._service = service if service is not None else get_tts_service()
 
@@ -48,6 +50,7 @@ class RealtimeTTSBridge:
                 prompt_text=self.prompt_text,
                 instruct=self.instruct,
                 speed=self.speed,
+                auto_prosody=self.auto_prosody,
             )
             yield {
                 "type": "tts_start",

@@ -97,6 +97,7 @@ class Settings:
     TTS_DEFAULT_VOICE: str = ""
     TTS_TIMEOUT_SECONDS: float = 120.0
     TTS_MAX_CONCURRENT_REQUESTS: int = 2
+    TTS_AUTO_PROSODY_DEFAULT: bool = False
 
     # 音色库与双人谈话音色提取配置
     VOICE_DB_PATH: str = str(BASE_DIR / "data" / "voices.db")
@@ -331,6 +332,10 @@ class Settings:
         )
         if not 1 <= self.TTS_MAX_CONCURRENT_REQUESTS <= 16:
             raise ValueError("TTS_MAX_CONCURRENT_REQUESTS must be between 1 and 16")
+        self.TTS_AUTO_PROSODY_DEFAULT = (
+            os.getenv("TTS_AUTO_PROSODY_DEFAULT", "false").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
 
         # 音色库配置
         self.VOICE_DB_PATH = os.path.expanduser(
