@@ -101,6 +101,7 @@ def _build_monitor(config: StreamConfig) -> Optional[RealtimeMonitorBridge]:
         )
     return get_monitor_service().create_realtime_bridge(
         session_id=config.monitor.session_id or f"ws-{uuid.uuid4().hex[:12]}",
+        scene=config.monitor.scene,
         enable_keywords=config.monitor.enable_keywords,
         enable_pinyin=config.monitor.enable_pinyin,
         enable_jev=config.monitor.enable_jev,
@@ -217,7 +218,9 @@ class RealtimeSidecarRunner:
                 if utt_text:
                     await asyncio.wait_for(self._tts_queue.put((utt_idx, utt_text)), 10)
             if self.monitor_bridge is not None:
-                fin_hits, excerpt, all_hits = self.monitor_bridge.finalize_utterance()
+                fin_hits, excerpt, all_hits = self.monitor_bridge.finalize_utterance(
+                    utterance_idx=utt_idx
+                )
                 if fin_hits:
                     inline_events.append({"type": "sensitive_hit", "utterance": utt_idx, "hits": fin_hits})
                 if excerpt or all_hits:
@@ -238,7 +241,14 @@ class RealtimeSidecarRunner:
         if not event.get("done") and self.translator is not None:
             await asyncio.wait_for(self._translation_queue.put(event), 5)
 
-        inline_events.extend(self.speakers.ready())
+        speaker_events = self.speakers.ready()
+        if self.monitor_bridge is not None:
+            for spk_ev in speaker_events:
+                if spk_ev.get("speaker") and spk_ev.get("utterance") is not None:
+                    self.monitor_bridge.attach_speaker(
+                        int(spk_ev["utterance"]), str(spk_ev["speaker"])
+                    )
+        inline_events.extend(speaker_events)
         return inline_events
 
     async def flush_before_done(
@@ -292,12 +302,25 @@ class RealtimeSidecarRunner:
                 item = await self._speaker_queue.get()
                 if item is None:
                     self.speakers.ended = True
-                    await send_fn(*await self.speakers.advance())
+                    events = await self.speakers.advance()
+                    self._notify_speakers_to_monitor(events)
+                    await send_fn(*events)
                     return
                 self.speakers.feed(item)
-                await send_fn(*await self.speakers.advance())
+                events = await self.speakers.advance()
+                self._notify_speakers_to_monitor(events)
+                await send_fn(*events)
         finally:
             self._speaker_done.set()
+
+    def _notify_speakers_to_monitor(self, events: list[dict[str, Any]]) -> None:
+        if self.monitor_bridge is None:
+            return
+        for spk_ev in events:
+            if spk_ev.get("speaker") and spk_ev.get("utterance") is not None:
+                self.monitor_bridge.attach_speaker(
+                    int(spk_ev["utterance"]), str(spk_ev["speaker"])
+                )
 
     async def _run_translations(self, send_fn: SendFn) -> None:
         if self.translator is None:

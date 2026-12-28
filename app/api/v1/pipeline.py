@@ -122,6 +122,9 @@ async def pipeline_offline(
     ),
     monitor_enable_jev: bool = Form(default=True),
     monitor_enable_llm_review: bool = Form(default=False),
+    monitor_scene: Literal["general", "dorm", "interview", "family_call"] = Form(
+        default="general"
+    ),
     monitor_alert_threshold: Literal["low", "medium", "high", "critical"] = Form(
         default="medium"
     ),
@@ -281,6 +284,7 @@ async def pipeline_offline(
             enable_monitor=enable_monitor,
             monitor_enable_jev=monitor_enable_jev,
             monitor_enable_llm_review=monitor_enable_llm_review,
+            monitor_scene=monitor_scene,
             monitor_alert_threshold=monitor_alert_threshold,
             monitor_webhook_url=monitor_webhook_url,
             monitor_source="offline",
@@ -357,6 +361,9 @@ async def create_pipeline_job(
     enable_monitor: bool = Form(default=False),
     monitor_enable_jev: bool = Form(default=True),
     monitor_enable_llm_review: bool = Form(default=False),
+    monitor_scene: Literal["general", "dorm", "interview", "family_call"] = Form(
+        default="general"
+    ),
     monitor_alert_threshold: Literal["low", "medium", "high", "critical"] = Form(
         default="medium"
     ),
@@ -456,6 +463,7 @@ async def create_pipeline_job(
         "enable_monitor": enable_monitor,
         "monitor_enable_jev": monitor_enable_jev,
         "monitor_enable_llm_review": monitor_enable_llm_review,
+        "monitor_scene": monitor_scene,
         "monitor_alert_threshold": monitor_alert_threshold,
         "monitor_webhook_url": monitor_webhook_url,
     }

@@ -47,6 +47,7 @@ class StreamTTSConfig(BaseModel):
 class StreamMonitorConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     enabled: bool = False
+    scene: Literal["general", "dorm", "interview", "family_call"] = "general"
     enable_keywords: bool = True
     enable_pinyin: bool = True
     enable_jev: bool = True

@@ -775,3 +775,114 @@ def test_realtime_hotwords_demo_transcode_and_env_lf_hygiene(tmp_path: Path):
     env_raw = Path(".env").read_bytes()
     assert b"\r\n" not in env_raw, ".env must use pure LF line endings"
     assert b"ASR_DEFAULT_HOTWORDS=" in env_raw
+
+
+def test_dual_channel_smoother_scene_profiles_and_speaker_long_context(tmp_path: Path):
+    """Verify fast/slow smoother, acoustic_scene normal_speech damping, and speaker-labeled scene LLM review."""
+    from app.services.monitor.fusion import evaluate_risk
+    from app.services.monitor.smoothing import RealtimeAcousticSmoother
+    from app.services.translation import TranslationService, reset_translation_service_for_tests
+
+    # 1) Dual-channel smoother: isolated uncorroborated spike is damped (<0.60); 2nd window confirms; fast-path 0 delay
+    smoother = RealtimeAcousticSmoother()
+    normal_ac = {"rms_db": -22.0, "peak_db": -6.0}
+    w1 = smoother.apply(
+        {
+            "conflict_shout": {"id": "conflict_shout", "task": "noul", "label": "yes", "yes_prob": 0.82},
+            "emotion_state": {"id": "emotion_state", "task": "choice", "label": "calm", "confidence": 0.80},
+        },
+        acoustic=normal_ac,
+        has_keywords=False,
+    )
+    assert w1["conflict_shout"]["fast_path"] is False
+    assert w1["conflict_shout"]["yes_prob"] < 0.60
+
+    w2 = smoother.apply(
+        {
+            "conflict_shout": {"id": "conflict_shout", "task": "noul", "label": "yes", "yes_prob": 0.85},
+            "emotion_state": {"id": "emotion_state", "task": "choice", "label": "calm", "confidence": 0.70},
+        },
+        acoustic=normal_ac,
+        has_keywords=False,
+    )
+    assert w2["conflict_shout"]["consecutive_windows"] == 2
+    assert w2["conflict_shout"]["yes_prob"] >= 0.72
+
+    fast = smoother.apply(
+        {
+            "distress_cry": {"id": "distress_cry", "task": "noul", "label": "yes", "yes_prob": 0.90},
+            "conflict_shout": {"id": "conflict_shout", "task": "noul", "label": "yes", "yes_prob": 0.94},
+            "emotion_state": {"id": "emotion_state", "task": "choice", "label": "angry", "confidence": 0.92},
+        },
+        acoustic={"rms_db": -13.5, "peak_db": -0.5},
+        has_keywords=False,
+    )
+    assert fast["distress_cry"]["fast_path"] is True
+    assert fast["distress_cry"]["yes_prob"] == pytest.approx(0.90)
+    assert fast["conflict_shout"]["fast_path"] is True
+    assert fast["conflict_shout"]["yes_prob"] == pytest.approx(0.94)
+
+    # 2) acoustic_scene == normal_speech damps overconfident noul drift on normal volume
+    calm_res = evaluate_risk(
+        keyword_hits=[],
+        jev_results={
+            "acoustic_scene": {"id": "acoustic_scene", "task": "choice", "label": "normal_speech", "confidence": 0.65},
+            "conflict_shout": {"id": "conflict_shout", "task": "noul", "label": "yes", "yes_prob": 0.96},
+            "emotion_state": {"id": "emotion_state", "task": "choice", "label": "calm", "confidence": 0.85},
+        },
+        acoustic_features={"rms_db": -21.0, "peak_db": -5.0, "low_clarity_audio": False, "anomalies": []},
+        scene="interview",
+    )
+    assert calm_res["risk_level"] in {"none", "low"}, f"normal_speech must damp false drift: {calm_res}"
+
+    # 3) Speaker-attributed 90s long context + interview scene prompt guidance
+    captured: list[tuple[str, str]] = []
+
+    class _CaptureLLM:
+        is_configured = True
+
+        async def complete_json(self, *, system_prompt: str, user_prompt: str, max_tokens: int = 512):
+            captured.append((system_prompt, user_prompt))
+            return {
+                "confirmed": False,
+                "is_false_positive": True,
+                "adjusted_risk_level": "none",
+                "adjusted_risk_score": 5.0,
+                "implicit_categories": [],
+                "rationale": "民警宣教引用监规",
+            }
+
+        async def aclose(self):
+            return None
+
+    mon = MonitorService(db_path=str(tmp_path / "mon_sc.db"), storage_dir=str(tmp_path / "al_sc"), seed_defaults=True)
+    reset_translation_service_for_tests(TranslationService(provider=_CaptureLLM()))
+    try:
+        bridge = mon.create_realtime_bridge(
+            session_id="sess-scene",
+            scene="interview",
+            enable_keywords=True,
+            enable_jev=False,
+            enable_llm_review=True,
+        )
+        pcm = (np.sin(2.0 * np.pi * 440.0 * np.linspace(0, 2.0, 32000, endpoint=False)) * 0.2 * 32767.0).astype("<i2").tobytes()
+        bridge.feed_audio(pcm)
+        bridge.scan_delta("监规明确严禁任何违法违纪行为。")
+        _, ex1, h1 = bridge.finalize_utterance(utterance_idx=0)
+        bridge.attach_speaker(0, "说话人1")
+
+        bridge.feed_audio(pcm)
+        bridge.scan_delta("知道了警官，我会认真遵守规章制度的。")
+        _, ex2, h2 = bridge.finalize_utterance(utterance_idx=1)
+        bridge.attach_speaker(1, "说话人2")
+
+        ctx = bridge.recent_transcript(0.0, 4.0, long_context=True)
+        assert "[说话人1]:" in ctx and "[说话人2]:" in ctx
+
+        asyncio.run(bridge.evaluate_window(pcm_bytes=pcm, transcript_excerpt=ex2, extra_hits=h2, trigger="utterance_end"))
+        assert len(captured) == 1
+        assert "民警个别谈话" in captured[0][0]
+        assert "[说话人1]:" in captured[0][1]
+    finally:
+        reset_translation_service_for_tests(None)
+        mon.close()

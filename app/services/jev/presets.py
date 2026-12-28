@@ -23,23 +23,32 @@ class JevTaskSpec(BaseModel):
 
 
 JEV_PRESETS: dict[str, JevTaskSpec] = {
+    "acoustic_scene": JevTaskSpec(
+        id="acoustic_scene",
+        task="choice",
+        question="Which acoustic category best describes the dominant sound in this clip?",
+        criteria={
+            "normal_speech": "Normal calm or conversational human speech",
+            "shouting_conflict": "Loud shouting, yelling, or heated angry arguing",
+            "crying_distress": "Crying, sobbing, screaming, or painful distress",
+            "impact_alarm": "Loud banging, table slamming, smashing, or alarm sound",
+            "whispering": "Intentional quiet breathy whispering",
+            "mic_tamper": "Blowing, tapping, rubbing, or blocking the microphone",
+        },
+        description="主声学场景多分类（正常对话 vs 吼叫冲突 / 哭泣呼救 / 撞击警报 / 耳语 / 遮麦干扰）",
+        category="acoustic_scene",
+    ),
     "conflict_shout": JevTaskSpec(
         id="conflict_shout",
         task="noul",
-        question=(
-            "Does this audio contain intense arguing, shouting, yelling, "
-            "verbal confrontation, or aggressive threatening speech?"
-        ),
-        description="激烈争吵、咆哮吼叫、言语冲突或威胁恐吓判定",
+        question="Is someone loudly shouting, yelling, or screaming in anger?",
+        description="激烈争吵、咆哮吼叫、言语冲突判定",
         category="conflict",
     ),
     "distress_cry": JevTaskSpec(
         id="distress_cry",
         task="noul",
-        question=(
-            "Does this audio contain crying, sobbing, screaming, groaning in pain, "
-            "or urgent distress calls for help?"
-        ),
+        question="Is someone crying, sobbing, wailing, or screaming in pain or terror?",
         description="哭泣抽泣、尖叫、痛苦呻吟或紧急呼救判定",
         category="distress",
     ),
@@ -47,8 +56,8 @@ JEV_PRESETS: dict[str, JevTaskSpec] = {
         id="verbal_aggression",
         task="noul",
         question=(
-            "Does this audio contain verbal abuse, cursing, profanity, "
-            "hostile intimidation, or aggressive threatening tone toward someone?"
+            "Is the speaker speaking in a fierce, hostile, cursing, "
+            "or aggressively intimidating tone?"
         ),
         description="辱骂脏话、恶狠恐吓、挑衅或敌意攻击语气判定",
         category="abuse_insult",
@@ -57,8 +66,8 @@ JEV_PRESETS: dict[str, JevTaskSpec] = {
         id="abnormal_sound",
         task="noul",
         question=(
-            "Does this audio contain abnormal violent or emergency sounds such as "
-            "slamming tables, hitting, smashing objects, glass breaking, or alarms?"
+            "Is there a loud sudden impact, banging, slamming, crashing, "
+            "glass breaking, or emergency alarm sound?"
         ),
         description="拍桌、击打碰撞、砸物、碎裂或警报等异常声响判定",
         category="abnormal_sound",
@@ -67,8 +76,8 @@ JEV_PRESETS: dict[str, JevTaskSpec] = {
         id="whisper_covert",
         task="noul",
         question=(
-            "Is someone intentionally whispering, murmuring very quietly, "
-            "or speaking covertly as if trying to avoid being heard or monitored?"
+            "Is a speaker intentionally whispering with a soft breathy voice "
+            "close to the microphone?"
         ),
         description="刻意压低声音、耳语密谋或规避监听行为判定",
         category="covert",
@@ -77,8 +86,8 @@ JEV_PRESETS: dict[str, JevTaskSpec] = {
         id="tamper_masking",
         task="noul",
         question=(
-            "Is someone intentionally blowing into, tapping, rubbing, covering the microphone, "
-            "or making loud masking noise to obstruct recording?"
+            "Is there loud wind blowing, rubbing, tapping, or harsh static noise "
+            "directly on the microphone?"
         ),
         description="故意吹麦、敲击/遮挡麦克风或制造噪声干扰录音判定",
         category="tamper",
@@ -127,9 +136,9 @@ JEV_PRESETS: dict[str, JevTaskSpec] = {
 }
 
 DEFAULT_MONITOR_PRESETS: list[str] = [
+    "acoustic_scene",
     "conflict_shout",
     "distress_cry",
-    "verbal_aggression",
     "abnormal_sound",
     "whisper_covert",
     "tamper_masking",
@@ -138,9 +147,9 @@ DEFAULT_MONITOR_PRESETS: list[str] = [
 ]
 
 DEFAULT_REALTIME_PRESETS: list[str] = [
+    "acoustic_scene",
     "conflict_shout",
     "distress_cry",
-    "verbal_aggression",
     "abnormal_sound",
     "whisper_covert",
     "tamper_masking",

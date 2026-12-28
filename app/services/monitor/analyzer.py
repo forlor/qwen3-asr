@@ -207,6 +207,7 @@ class OfflineMonitorAnalyzer:
         session_id: Optional[str] = None,
         job_id: Optional[str] = None,
         tenant: str = "default",
+        scene: str = "general",
         keyword_categories: Optional[list[str]] = None,
         save_alert: bool = True,
         metadata: Optional[dict[str, Any]] = None,
@@ -258,16 +259,27 @@ class OfflineMonitorAnalyzer:
             )
 
             assessment = evaluate_risk(
-                keyword_hits=keyword_hits, jev_results=jev_results, acoustic_features=acoustic_features, text=transcript
+                keyword_hits=keyword_hits,
+                jev_results=jev_results,
+                acoustic_features=acoustic_features,
+                text=transcript,
+                scene=scene,
             )
             llm_review: Optional[dict[str, Any]] = None
             if enable_llm_review:
+                dialogue_lines = [
+                    f"[{s['speaker']}]: {s['text']}" if s.get("speaker") else str(s.get("text") or "")
+                    for s in segments
+                    if str(s.get("text") or "").strip()
+                ]
+                llm_text = "\n".join(dialogue_lines) if dialogue_lines else transcript
                 assessment, llm_review = await review_with_llm(
-                    text=transcript,
+                    text=llm_text,
                     keyword_hits=keyword_hits,
                     jev_results=jev_results,
                     acoustic_features=acoustic_features,
                     base_assessment=assessment,
+                    scene=scene,
                 )
 
             alert_dict = None

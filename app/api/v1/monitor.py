@@ -89,6 +89,7 @@ async def monitor_analyze(
     strict_jev: bool = Form(default=False),
     jev_presets: Optional[str] = Form(default=None),
     enable_llm_review: bool = Form(default=False),
+    scene: Literal["general", "dorm", "interview", "family_call"] = Form(default="general"),
     alert_threshold: Literal["low", "medium", "high", "critical"] = Form(
         default="medium"
     ),
@@ -137,6 +138,7 @@ async def monitor_analyze(
             strict_jev=strict_jev,
             jev_presets=presets_list,
             enable_llm_review=enable_llm_review,
+            scene=scene,
             alert_threshold=alert_threshold,
             webhook_url=webhook_url,
             source="standalone",

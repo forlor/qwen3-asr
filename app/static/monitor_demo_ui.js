@@ -26,6 +26,14 @@ const ANOMALY_CN = {
   heavy_speaker_overlap: '抢话重叠',
   frequent_interruption: '频繁打断',
 };
+const SCENE_ACOUSTIC_CN = {
+  normal_speech: '正常对话',
+  shouting_conflict: '吼叫冲突',
+  crying_distress: '哭泣呼救',
+  impact_alarm: '撞击警报',
+  whispering: '低声耳语',
+  mic_tamper: '遮麦干扰',
+};
 
 const $ = (id) => document.getElementById(id);
 
@@ -92,6 +100,7 @@ export class MonitorDashboardUI {
       row.querySelector('.jev-val').textContent = '0%';
     }
     if ($('mQual')) $('mQual').textContent = '-- / 5';
+    if ($('jevSceneBadge')) $('jevSceneBadge').textContent = '声学场景: --';
   }
 
   drawWave(data, isLive) {
@@ -190,6 +199,11 @@ export class MonitorDashboardUI {
   updateJevAndAcoustics(ev) {
     const jr = ev.jev_results || {};
     $('jevWindowMeta').textContent = `${ev.trigger || 'window'} · ${ev.start_sec ?? 0}s - ${ev.end_sec ?? 0}s${ev.jev_degraded ? ' (Jev降级)' : ''}`;
+    if ($('jevSceneBadge') && jr.acoustic_scene?.label) {
+      const lbl = SCENE_ACOUSTIC_CN[jr.acoustic_scene.label] || jr.acoustic_scene.label;
+      const confPct = Math.round(Number(jr.acoustic_scene.confidence || 0) * 100);
+      $('jevSceneBadge').textContent = `声学场景: ${lbl} ${confPct}%`;
+    }
     for (const row of $('jevBars').querySelectorAll('.jev-row')) {
       const item = jr[row.dataset.key];
       const prob = item ? Number(item.yes_prob || 0) : 0;

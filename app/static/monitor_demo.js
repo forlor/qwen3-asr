@@ -157,6 +157,7 @@ async function startSession() {
       ...(hotwords ? { hotwords } : {}),
       monitor: {
         enabled: true,
+        scene: $('cfgScene').value,
         enable_keywords: true,
         enable_pinyin: $('cfgPinyin').checked,
         enable_jev: $('cfgJev').checked,
