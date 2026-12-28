@@ -32,7 +32,7 @@ from app.services.tts import get_tts_service
 from app.services.voices import get_voice_service
 from app.utils.audio import (
     cleanup_temp_file,
-    download_audio_to_temp_file,
+    generate_temp_audio_path,
     save_upload_file_to_temp_file,
 )
 
@@ -224,29 +224,25 @@ async def pipeline_offline(
 
         monitor_audio_path: Optional[str] = None
         if enable_monitor:
-            if file is not None:
-                monitor_audio_path, _ = await save_upload_file_to_temp_file(file)
-                cleanup_paths.append(monitor_audio_path)
-            elif audio_address:
-                monitor_audio_path = await run_sync(
-                    download_audio_to_temp_file, audio_address.strip()
-                )
-                cleanup_paths.append(monitor_audio_path)
+            monitor_audio_path = generate_temp_audio_path(
+                prefix="pipe_mon", suffix=".wav"
+            )
+            cleanup_paths.append(monitor_audio_path)
 
         asr_started = time.perf_counter()
         transcription_service = get_offline_transcription_service()
         inference_task = await transcription_service.start_transcription(
             audio_data=None,
-            audio_file=None if monitor_audio_path else file,
-            uploaded_path=monitor_audio_path,
+            audio_file=file,
             filename=file.filename if file is not None else None,
-            audio_address=None if monitor_audio_path else audio_address,
+            audio_address=audio_address,
             options=OfflineTranscriptionOptions(
                 sample_rate=16000,
                 hotwords=context,
                 enable_speaker_diarization=enable_speaker_diarization,
                 word_timestamps=word_timestamps,
                 task_id=f"pipe-{int(time.time() * 1000)}",
+                retain_normalized_path=monitor_audio_path,
             ),
         )
         asr_result = await inference_task
@@ -259,10 +255,15 @@ async def pipeline_offline(
             language=language,
         )
 
+        effective_monitor_audio = (
+            monitor_audio_path
+            if monitor_audio_path and os.path.isfile(monitor_audio_path)
+            else None
+        )
         result, audio_bytes, media_type = await run_post_asr_pipeline(
             asr_payload=asr_payload,
             asr_elapsed_ms=asr_elapsed_ms,
-            audio_path=monitor_audio_path,
+            audio_path=effective_monitor_audio,
             enable_translation=enable_translation,
             translation_direction=translation_direction,
             translation_glossary=glossary_dict,

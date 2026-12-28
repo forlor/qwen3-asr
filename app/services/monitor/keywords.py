@@ -180,6 +180,7 @@ class KeywordDetector:
         self._exact_map: dict[str, list[KeywordRecord]] = {}
         self._pinyin_index: dict[tuple[str, ...], list[KeywordRecord]] = {}
         self._pinyin_lengths: list[int] = []
+        self._max_word_chars: int = 8
 
         if self._store is not None:
             if seed_defaults and self._store.count_keywords(enabled_only=False) == 0:
@@ -223,12 +224,21 @@ class KeywordDetector:
             self._ac = automaton
             self._pinyin_index = pinyin_index
             self._pinyin_lengths = sorted({len(k) for k in pinyin_index}, reverse=True)
+            self._max_word_chars = max(
+                (len(rec.word.strip()) for rec in records if rec.enabled and rec.word.strip()),
+                default=8,
+            )
             return len(self._records)
 
     @property
     def keyword_count(self) -> int:
         with self._lock:
             return len(self._records)
+
+    @property
+    def max_keyword_length(self) -> int:
+        with self._lock:
+            return self._max_word_chars
 
     def scan(
         self,

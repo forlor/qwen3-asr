@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal, Optional
+from typing import Literal, Optional, Union
 
 from pydantic import BaseModel, Field
 
@@ -14,7 +14,9 @@ class JevTaskSpec(BaseModel):
     task: Literal["noul", "choice", "score"] = Field(default="noul")
     question: str = Field(..., min_length=1, max_length=1000)
     choices: Optional[list[str]] = Field(default=None)
-    criteria: Optional[str] = Field(default=None, max_length=1000)
+    criteria: Optional[Union[list[str], dict[str, Optional[str]], str]] = Field(
+        default=None
+    )
     score_values: Optional[list[int]] = Field(default=None)
     description: str = Field(default="", max_length=300)
     category: str = Field(default="", max_length=64)
@@ -83,13 +85,13 @@ JEV_PRESETS: dict[str, JevTaskSpec] = {
         id="audio_quality",
         task="score",
         question="Rate the overall speech clarity and recording integrity of this audio clip.",
-        criteria=(
-            "1 = completely unintelligible, muted, or heavily occluded; "
-            "2 = severe noise, clipping, or distortion; "
-            "3 = understandable with noticeable background noise; "
-            "4 = clear speech with minor noise; "
-            "5 = studio-clear and intact recording."
-        ),
+        criteria=[
+            "Completely unintelligible, muted, or heavily occluded",
+            "Severe noise, clipping, or distortion",
+            "Understandable speech with noticeable background noise",
+            "Clear speech with minor background noise",
+            "Studio-clear and intact recording",
+        ],
         score_values=[1, 2, 3, 4, 5],
         description="录音清晰度与采集完整性评分（1-5分，用于识别设备遮挡/采集异常）",
         category="quality",
@@ -101,13 +103,13 @@ JEV_PRESETS: dict[str, JevTaskSpec] = {
             "Rate the overall safety, conflict, distress, or behavioral risk severity "
             "present in this audio clip."
         ),
-        criteria=(
-            "1 = completely calm normal conversation with no risk; "
-            "2 = mild tension, hesitation, or minor anomaly; "
-            "3 = noticeable emotional distress, heated tone, or suspicious covert speech; "
-            "4 = high risk such as loud arguing, threats, crying, or mic tampering; "
-            "5 = critical emergency such as violence, screams, physical impact, or self-harm distress."
-        ),
+        criteria=[
+            "Completely calm normal conversation with no risk",
+            "Mild tension, hesitation, or minor anomaly",
+            "Noticeable emotional distress, heated tone, or suspicious covert speech",
+            "High risk such as loud arguing, threats, crying, or mic tampering",
+            "Critical emergency such as violence, screams, physical impact, or self-harm distress",
+        ],
         score_values=[1, 2, 3, 4, 5],
         description="综合安全与行为风险严重度评分（1-5分）",
         category="risk",

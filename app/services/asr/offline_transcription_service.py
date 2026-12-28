@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import shutil
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional
 
 from app.core.executor import run_sync
@@ -17,6 +20,17 @@ from app.services.audio import get_audio_service
 from app.utils.audio import cleanup_temp_file, save_upload_file_to_temp_file
 
 
+def _retain_audio_copy(src_path: str, dst_path: str) -> None:
+    """Hardlink (0-copy) or copy normalized 16kHz WAV for downstream consumers (e.g. Monitor)."""
+    Path(dst_path).parent.mkdir(parents=True, exist_ok=True)
+    if os.path.exists(dst_path):
+        os.remove(dst_path)
+    try:
+        os.link(src_path, dst_path)
+    except OSError:
+        shutil.copyfile(src_path, dst_path)
+
+
 @dataclass(frozen=True)
 class OfflineTranscriptionOptions:
     sample_rate: int = 16000
@@ -25,6 +39,7 @@ class OfflineTranscriptionOptions:
     word_timestamps: bool = False
     task_id: Optional[str] = None
     progress_callback: Optional[Callable[[str, int, int], None]] = None
+    retain_normalized_path: Optional[str] = None
 
 
 class OfflineTranscriptionService:
@@ -64,6 +79,12 @@ class OfflineTranscriptionService:
             )
             # Ownership of staged_path has now transferred into audio_service's ExitStack.
             staged_path = None
+            if options.retain_normalized_path:
+                await run_sync(
+                    _retain_audio_copy,
+                    audio.normalized_path,
+                    options.retain_normalized_path,
+                )
             request = OfflineASRRequest(
                 model_id=get_default_offline_model_id(),
                 audio_path=audio.normalized_path,
@@ -79,6 +100,8 @@ class OfflineTranscriptionService:
         except BaseException:
             if staged_path is not None:
                 cleanup_temp_file(staged_path)
+            if options.retain_normalized_path:
+                cleanup_temp_file(options.retain_normalized_path)
             resources.close()
             raise
 

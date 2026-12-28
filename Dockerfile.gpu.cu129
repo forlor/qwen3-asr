@@ -174,11 +174,20 @@ RUN --mount=type=cache,target=/root/.cache/uv \
             "numpy" \
             "scipy" \
             "pyyaml" \
+            "einops>=0.8.1" \
+            "imageio-ffmpeg>=0.6.0" \
+            "psutil>=7.0.0" \
+            "regex>=2024.11.6" \
+            "tqdm>=4.67.1" \
+            "packaging>=24.2" \
         && uv pip install --python /opt/venv-jev/bin/python --no-deps -e /opt/Qwen-Audio-Jev \
-        && /opt/venv-jev/bin/python -c "import torch, transformers, soundfile, librosa, qwen_audio_jev; \
-            from qwen_audio_jev import JevModel; \
+        && /opt/venv-jev/bin/python -c "import torch, transformers, soundfile, librosa, einops, psutil, qwen_audio_jev; \
+            from qwen_audio_jev.hf.modeling_jev import JevForAudioDecision; \
+            from qwen_audio_jev.hf.processing_jev import JevProcessor; \
+            from qwen_audio_jev.hf.inference import load_inference_model; \
+            from qwen_audio_jev.protocol import bundle_for, answer_for; \
             assert (torch.version.cuda or '').startswith('12.9'), f'Expected CUDA 12.9, got {torch.version.cuda}'; \
-            print('Verified /opt/venv-jev Qwen-Audio-Jev stack:', torch.__version__, 'CUDA', torch.version.cuda, 'transformers', transformers.__version__)"; \
+            print('Verified /opt/venv-jev resident HF Qwen-Audio-Jev stack:', torch.__version__, 'CUDA', torch.version.cuda, 'transformers', transformers.__version__)"; \
     fi
 
 ENV JEV_REPO_DIR=/opt/Qwen-Audio-Jev \

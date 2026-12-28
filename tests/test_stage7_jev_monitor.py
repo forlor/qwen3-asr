@@ -116,6 +116,22 @@ class FakeJevClient:
         self.calls += 1
         return {"model": "qwen-audio-3.1-jev-tiny", "elapsed_ms": 11.2, "results": dict(self._results)}
 
+    async def decide_windows(self, *, audio_path: str, windows: list[dict[str, Any]], tasks=None, presets=None) -> dict[str, Any]:
+        self.calls += 1
+        return {
+            "model": "qwen-audio-3.1-jev-tiny",
+            "elapsed_ms": 15.0,
+            "windows": [
+                {
+                    "start_sec": w["start_sec"],
+                    "end_sec": w["end_sec"],
+                    "reason": w.get("reason", ""),
+                    "results": dict(self._results),
+                }
+                for w in windows
+            ],
+        }
+
     async def aclose(self) -> None:
         return None
 
@@ -260,22 +276,12 @@ def test_monitor_analyze_webhook_evidence_ack_and_llm_false_positive(tmp_path: P
         received_webhooks.append((dict(request.headers), request.content))
         return httpx.Response(200, json={"ok": True})
 
-    store = SQLiteMonitorStore(str(tmp_path / "mon.db"))
-    dispatcher = AlertWebhookDispatcher(
-        store,
-        worker_count=1,
-        retry_base_delay=0.01,
-        http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(_mock_transport)),
-    )
     mon = MonitorService(
         db_path=str(tmp_path / "mon.db"),
         storage_dir=str(tmp_path / "alerts"),
         seed_defaults=True,
-        webhook_dispatcher=dispatcher,
     )
-    # Close duplicate store opened by MonitorService? Wait: share dispatcher with mon's store!
-    store.close()
-    mon._dispatcher = AlertWebhookDispatcher(
+    mon.dispatcher = AlertWebhookDispatcher(
         mon.store,
         worker_count=1,
         retry_base_delay=0.01,
@@ -400,6 +406,11 @@ def test_rest_jev_keywords_status_metrics_and_pipeline_offline_monitor(tmp_path:
 
     class _FakeOfflineSvc:
         async def start_transcription(self, **kwargs):
+            opts = kwargs.get("options")
+            if opts and opts.retain_normalized_path:
+                Path(opts.retain_normalized_path).parent.mkdir(parents=True, exist_ok=True)
+                Path(opts.retain_normalized_path).write_bytes(wav_bytes)
+
             async def _done():
                 return ASRFullResult(
                     text="别承认，我们明天统一口径串供",

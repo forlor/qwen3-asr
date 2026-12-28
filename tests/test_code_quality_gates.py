@@ -1,0 +1,336 @@
+"""Permanent engineering quality gates: AST size limits, upstream Jev v0.6.4 contract,
+real OfflineTranscriptionService audio retention, and O(1) realtime monitor guarantees.
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import io
+import os
+import wave
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core.config import settings
+from app.services.asr.engines import ASRFullResult, ASRSegmentResult
+from app.services.asr.offline_transcription_service import OfflineTranscriptionService
+from app.services.asr.runtime.router import RuntimeRouter
+from app.services.jev import JEV_PRESETS, JevService, JevTaskSpec, reset_jev_service_for_tests
+from app.services.jev.engine import _build_official_request, _normalize_jev_output
+from app.services.jev.server import create_app as create_jev_app
+from app.services.monitor import MonitorService, reset_monitor_service_for_tests
+from app.utils.audio import NormalizedAudio
+
+
+def _make_wav_bytes(duration_sec: float = 2.0, sr: int = 16000) -> bytes:
+    t = np.linspace(0.0, duration_sec, int(sr * duration_sec), endpoint=False)
+    samples = (np.sin(2.0 * np.pi * 440.0 * t) * 0.25).astype(np.float32)
+    pcm = (samples * 32767.0).astype("<i2").tobytes()
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm)
+    return buf.getvalue()
+
+
+def test_ast_no_god_classes_or_god_functions():
+    """Enforce modular file, class, and function size limits across Jev, Monitor, and Gateway."""
+    target_files = [
+        *sorted(Path("app/services/jev").glob("*.py")),
+        *sorted(Path("app/services/monitor").glob("*.py")),
+        Path("app/services/realtime/gateway.py"),
+        Path("app/services/realtime/sidecars.py"),
+    ]
+    max_file_lines = 450
+    max_class_lines = 300
+    max_func_lines = 135
+
+    violations: list[str] = []
+    for path in target_files:
+        source = path.read_text(encoding="utf-8")
+        lines = len(source.splitlines())
+        if lines > max_file_lines:
+            violations.append(f"{path}: {lines} lines > {max_file_lines}")
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                clen = (node.end_lineno or node.lineno) - node.lineno + 1
+                if clen > max_class_lines:
+                    violations.append(f"{path}::{node.name}: {clen} lines > {max_class_lines}")
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                flen = (node.end_lineno or node.lineno) - node.lineno + 1
+                if flen > max_func_lines:
+                    violations.append(f"{path}::{node.name}: {flen} lines > {max_func_lines}")
+
+    assert not violations, "Architecture size gate failed:\n" + "\n".join(violations)
+
+
+def test_monitor_async_functions_do_not_call_sync_disk_or_sqlite_writes():
+    """Prevent accidental event-loop blocking in app/services/monitor async coroutines."""
+    forbidden_calls = {"_write_pcm16_wav", "create_alert", "_persist_sync"}
+    violations: list[str] = []
+    for path in sorted(Path("app/services/monitor").glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.AsyncFunctionDef):
+                continue
+            for inner in ast.walk(node):
+                if isinstance(inner, ast.Call):
+                    func = inner.func
+                    name = (
+                        func.attr
+                        if isinstance(func, ast.Attribute)
+                        else (func.id if isinstance(func, ast.Name) else "")
+                    )
+                    if name in forbidden_calls:
+                        violations.append(f"{path}::{node.name} calls sync {name}() directly")
+    assert not violations, "Event-loop blocking violation:\n" + "\n".join(violations)
+
+
+def test_official_qwen_audio_jev_v064_protocol_contract():
+    """Verify every built-in preset and output parser strictly conforms to Qwen-Audio-Jev v0.6.4."""
+    for name, spec in JEV_PRESETS.items():
+        req = _build_official_request(spec, audio_path="/tmp/fake.wav")
+        assert "choices" not in req, f"Preset {name} must use 'criteria', not unknown 'choices'"
+        assert req["task"] in {"noul", "choice", "score"}
+        if req["task"] == "noul":
+            assert req["criteria"] == [0, 1]
+        elif req["task"] == "choice":
+            assert isinstance(req["criteria"], dict) and 2 <= len(req["criteria"]) <= 64
+        elif req["task"] == "score":
+            assert isinstance(req["criteria"], list) and 2 <= len(req["criteria"]) <= 10
+            assert all(isinstance(x, str) and x.strip() for x in req["criteria"])
+            assert len(set(req["criteria"])) == len(req["criteria"])
+            assert len(req["score_values"]) == len(req["criteria"])
+            assert req["score_values"] == sorted(set(req["score_values"]))
+
+    # Official v0.6.4 noul answer_for output: {"type": "noul", "noul": 0.93}
+    noul_out = _normalize_jev_output(
+        JEV_PRESETS["conflict_shout"],
+        {"model": "qwen-audio-3.1-jev-tiny", "answers": {"q1": {"type": "noul", "noul": 0.93}}},
+    )
+    assert noul_out["label"] == "yes"
+    assert noul_out["yes_prob"] == pytest.approx(0.93, abs=1e-4)
+    assert noul_out["no_prob"] == pytest.approx(0.07, abs=1e-4)
+
+    # Official v0.6.4 choice answer_for output: {"type": "choice", "choice": "angry", "probabilities": ...}
+    choice_out = _normalize_jev_output(
+        JEV_PRESETS["emotion_state"],
+        {
+            "model": "qwen-audio-3.1-jev-tiny",
+            "answers": {
+                "q1": {
+                    "type": "choice",
+                    "choice": "angry",
+                    "probabilities": {"calm": 0.05, "anxious": 0.05, "sad": 0.03, "angry": 0.85, "fearful": 0.02},
+                }
+            },
+        },
+    )
+    assert choice_out["label"] == "angry"
+    assert choice_out["confidence"] == pytest.approx(0.85, abs=1e-4)
+
+    # Official v0.6.4 score answer_for output: mapped_score is 1..5, score is 0..4 index!
+    score_out = _normalize_jev_output(
+        JEV_PRESETS["risk_severity"],
+        {
+            "model": "qwen-audio-3.1-jev-tiny",
+            "answers": {
+                "q1": {
+                    "type": "score",
+                    "score": 3.4,
+                    "mapped_score": 4.4,
+                    "probabilities": {"3": 0.6, "4": 0.4},
+                }
+            },
+        },
+    )
+    assert score_out["score"] == pytest.approx(4.4, abs=1e-3)
+
+
+def test_jev_server_batched_windows_single_http_call(tmp_path: Path):
+    """Verify /v1/decide windows=[...] slices audio_path directly in 1 HTTP call."""
+    wav_path = tmp_path / "long.wav"
+    wav_path.write_bytes(_make_wav_bytes(duration_sec=3.0, sr=16000))
+
+    class _WindowAwareFakeEngine:
+        def __init__(self, model_dir: str, variant: str = "qwen-audio-3.1-jev-tiny") -> None:
+            self.ready = False
+            self.window_batches = 0
+
+        def load(self) -> None:
+            self.ready = True
+
+        def decide_windows(self, audio_path: str, windows: list[dict], tasks: list[JevTaskSpec]) -> list[dict]:
+            assert os.path.isfile(audio_path)
+            self.window_batches += 1
+            return [
+                {
+                    "start_sec": w["start_sec"],
+                    "end_sec": w["end_sec"],
+                    "reason": w.get("reason", ""),
+                    "results": {
+                        t.id: _normalize_jev_output(t, {"type": "noul", "noul": 0.88})
+                        for t in tasks
+                    },
+                }
+                for w in windows
+            ]
+
+        def shutdown(self) -> None:
+            self.ready = False
+
+    jev_app = create_jev_app(engine_factory=_WindowAwareFakeEngine)
+    with TestClient(jev_app) as client:
+        resp = client.post(
+            "/v1/decide",
+            json={
+                "audio_path": str(wav_path),
+                "presets": ["conflict_shout", "distress_cry"],
+                "windows": [
+                    {"start_sec": 0.0, "end_sec": 1.5, "reason": "keyword_hit"},
+                    {"start_sec": 1.5, "end_sec": 3.0, "reason": "coverage"},
+                ],
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert len(body["windows"]) == 2
+        assert body["windows"][0]["results"]["conflict_shout"]["yes_prob"] == pytest.approx(0.88)
+        assert jev_app.state.engine.window_batches == 1
+
+
+def test_real_offline_transcription_retains_normalized_wav_for_monitor_and_cleans_up(tmp_path: Path):
+    """End-to-end ownership test using REAL OfflineTranscriptionService + AudioProcessingService.prepare()."""
+    temp_dir = tmp_path / "temp"
+    temp_dir.mkdir()
+    src_wav = tmp_path / "uploaded.wav"
+    src_wav.write_bytes(_make_wav_bytes(duration_sec=2.0, sr=16000))
+
+    mon = MonitorService(
+        db_path=str(tmp_path / "mon_real.db"),
+        storage_dir=str(tmp_path / "alerts_real"),
+        seed_defaults=True,
+    )
+    reset_monitor_service_for_tests(mon)
+
+    class _FakeJevWindowClient:
+        is_configured = True
+
+        async def health(self):
+            return {"ready": True, "configured": True}
+
+        async def decide_windows(self, *, audio_path: str, windows: list[dict], tasks=None, presets=None):
+            # Must receive a real existing 16kHz WAV even AFTER AudioProcessingService deleted uploaded_path!
+            assert os.path.isfile(audio_path)
+            return {
+                "model": "qwen-audio-3.1-jev-tiny",
+                "elapsed_ms": 10.0,
+                "windows": [
+                    {
+                        "start_sec": w["start_sec"],
+                        "end_sec": w["end_sec"],
+                        "reason": w.get("reason", ""),
+                        "results": {
+                            "conflict_shout": {"id": "conflict_shout", "task": "noul", "label": "yes", "yes_prob": 0.9, "no_prob": 0.1, "confidence": 0.9}
+                        },
+                    }
+                    for w in windows
+                ],
+            }
+
+        async def aclose(self):
+            return None
+
+    reset_jev_service_for_tests(JevService(client=_FakeJevWindowClient()))
+
+    router = RuntimeRouter(max_concurrent=1)
+
+    def _infer(*, audio_path: str, **kwargs):
+        assert os.path.isfile(audio_path)
+        return ASRFullResult(
+            text="我要越狱逃跑",
+            segments=[ASRSegmentResult("我要越狱逃跑", 0.1, 1.9, speaker_id="说话人1")],
+            duration=2.0,
+        )
+
+    try:
+        with (
+            patch.object(settings, "TEMP_DIR", str(temp_dir)),
+            patch("app.services.audio.audio_service.normalize_audio_for_asr", side_effect=lambda p, sr=16000: NormalizedAudio(p)),
+            patch("app.services.asr.runtime.router.get_model_manager", return_value=SimpleNamespace()),
+            patch("app.services.asr.offline_transcription_service.get_default_offline_model_id", return_value="confucius4-r2t2"),
+            patch.object(router, "resolve_model_id", return_value="confucius4-r2t2"),
+            patch.object(router, "_get_engine", return_value=SimpleNamespace(transcribe_long_audio=_infer)),
+            patch("app.services.asr.offline_transcription_service.get_runtime_router", return_value=router),
+            patch("app.services.asr.offline_transcription_service.get_offline_transcription_service", return_value=OfflineTranscriptionService()),
+        ):
+            res = asyncio.run(
+                mon.analyze_audio(
+                    str(src_wav),
+                    asr_payload=None,
+                    enable_jev=True,
+                    enable_llm_review=False,
+                    alert_threshold="medium",
+                )
+            )
+            assert res["duration_sec"] == pytest.approx(2.0, abs=0.05)
+            assert res["acoustic_features"]["rms_db"] > -40.0
+            assert res["jev_results"]["conflict_shout"]["label"] == "yes"
+            assert res["alert"] is not None
+            persisted = mon.get_alert(res["alert"]["alert_id"])
+            assert persisted is not None and persisted.evidence_path and Path(persisted.evidence_path).is_file()
+            # Both uploaded.wav (owned by AudioProcessingService) and retained temp WAV must be cleaned!
+            assert not src_wav.exists()
+            assert list(temp_dir.iterdir()) == []
+    finally:
+        reset_jev_service_for_tests(None)
+        reset_monitor_service_for_tests(None)
+
+
+def test_realtime_monitor_o1_tail_scan_hit_preservation_and_no_duplicate_session_end(tmp_path: Path):
+    """Verify O(1) cross-chunk boundary scanning, periodic hit preservation, and non-duplicate session_end."""
+    mon = MonitorService(
+        db_path=str(tmp_path / "mon_rt.db"),
+        storage_dir=str(tmp_path / "alerts_rt"),
+        seed_defaults=True,
+    )
+    try:
+        bridge = mon.create_realtime_bridge(
+            session_id="sess-o1",
+            enable_keywords=True,
+            enable_pinyin=True,
+            enable_jev=False,
+            alert_threshold="medium",
+        )
+        # 1) Feed a 500-char benign monologue, then split a sensitive word across two tiny deltas
+        assert bridge.scan_delta("正常谈话内容。" * 72) == []  # 504 chars
+        assert bridge.scan_delta("他打算晚上准备越") == []
+        hits = bridge.scan_delta("狱，并且明天紫纱")
+        words = {h["word"] for h in hits}
+        assert {"越狱", "自杀"}.issubset(words)
+        yueyu_hit = next(h for h in hits if h["word"] == "越狱")
+        assert yueyu_hit["start_pos"] == 504 + 7
+        assert "准备越狱" in yueyu_hit["excerpt"]
+
+        # 2) Periodic window fires mid-sentence: must NOT erase utterance hits for utterance_end
+        pcm = (np.sin(2 * np.pi * 440 * np.linspace(0, 1.0, 16000, endpoint=False)) * 0.2 * 32767).astype("<i2").tobytes()
+        bridge.feed_audio(pcm)
+        asyncio.run(bridge.evaluate_window(pcm_bytes=pcm, trigger="periodic"))
+        _, excerpt, all_hits = bridge.finalize_utterance()
+        assert len(all_hits) >= 2
+        assert "越狱" in excerpt
+
+        # 3) After snapshot_audio_window(mark_evaluated=True) with empty utterance, has_unevaluated_tail() is False
+        bridge.snapshot_audio_window(mark_evaluated=True)
+        assert bridge.has_unevaluated_tail() is False
+    finally:
+        mon.close()

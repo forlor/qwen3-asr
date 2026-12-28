@@ -133,3 +133,19 @@ class JevClient:
             "presets": list(presets or []),
         }
         return await self._post_decide(payload)
+
+    async def decide_windows(
+        self,
+        *,
+        audio_path: str,
+        windows: list[dict[str, Any]],
+        tasks: Optional[list[JevTaskSpec]] = None,
+        presets: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "audio_path": audio_path,
+            "windows": windows,
+            "tasks": [t.model_dump(exclude_none=True) for t in (tasks or [])],
+            "presets": list(presets or []),
+        }
+        return await self._post_decide(payload)

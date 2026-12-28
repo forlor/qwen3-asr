@@ -113,6 +113,35 @@ class JevService:
             )
             raise
 
+    async def decide_windows(
+        self,
+        *,
+        audio_path: str,
+        windows: list[dict[str, Any]],
+        tasks: Optional[list[JevTaskSpec]] = None,
+        presets: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        if not windows:
+            return {"model": "", "elapsed_ms": 0.0, "windows": []}
+        resolved = self._resolve_tasks(tasks=tasks, presets=presets)
+        started = time.perf_counter()
+        metrics = get_metrics()
+        try:
+            resp = await self._client.decide_windows(
+                audio_path=audio_path, windows=windows, tasks=resolved
+            )
+            metrics.record_jev(
+                status="success",
+                elapsed_ms=(time.perf_counter() - started) * 1000.0,
+            )
+            return resp
+        except Exception:
+            metrics.record_jev(
+                status="error",
+                elapsed_ms=(time.perf_counter() - started) * 1000.0,
+            )
+            raise
+
 
 _jev_service: Optional[JevService] = None
 

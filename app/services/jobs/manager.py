@@ -387,6 +387,11 @@ class AsyncJobManager:
             else None
         )
         normalized_prompt_wav: Optional[str] = None
+        retained_monitor_wav: Optional[str] = (
+            str(self.inputs_dir / f"{job_id}_mon16k.wav")
+            if isinstance(pipeline_cfg, dict) and pipeline_cfg.get("enable_monitor")
+            else None
+        )
         try:
             asr_started = time.perf_counter()
             inference_task = await transcription_service.start_transcription(
@@ -403,6 +408,7 @@ class AsyncJobManager:
                     word_timestamps=bool(job.options.get("word_timestamps", False)),
                     task_id=job_id,
                     progress_callback=on_progress,
+                    retain_normalized_path=retained_monitor_wav,
                 ),
             )
             self._active_tasks[job_id] = inference_task
@@ -445,10 +451,15 @@ class AsyncJobManager:
                     if enable_tts
                     else None
                 )
+                monitor_audio_path = (
+                    retained_monitor_wav
+                    if retained_monitor_wav and os.path.isfile(retained_monitor_wav)
+                    else job.input_path
+                )
                 payload, _, _ = await run_post_asr_pipeline(
                     asr_payload=asr_payload,
                     asr_elapsed_ms=asr_elapsed_ms,
-                    audio_path=job.input_path,
+                    audio_path=monitor_audio_path,
                     enable_translation=bool(pipeline_cfg.get("enable_translation", False)),
                     translation_direction=str(
                         pipeline_cfg.get("translation_direction") or "auto"
@@ -522,6 +533,8 @@ class AsyncJobManager:
                 cleanup_temp_file(prompt_wav_to_cleanup)
             if normalized_prompt_wav and os.path.exists(normalized_prompt_wav):
                 cleanup_temp_file(normalized_prompt_wav)
+            if retained_monitor_wav and os.path.exists(retained_monitor_wav):
+                cleanup_temp_file(retained_monitor_wav)
 
     def _enqueue_webhook(self, record: JobRecord, *, payload: Any) -> None:
         """Enqueue webhook delivery asynchronously so ASR workers never block on callbacks."""
