@@ -87,7 +87,8 @@ class JevEngine:
             logger.warning("Skipping Jev VRAM budget cap: %s", exc)
         self._device = device
 
-        from qwen_audio_jev.hf.inference import load_inference_model  # type: ignore[import-not-found]
+        import torch
+        from qwen_audio_jev.hf.modeling_jev import JevForAudioDecision  # type: ignore[import-not-found]
         from qwen_audio_jev.hf.processing_jev import JevProcessor  # type: ignore[import-not-found]
         from qwen_audio_jev.hf_runner import inspect_hf_checkpoint  # type: ignore[import-not-found]
 
@@ -97,7 +98,16 @@ class JevEngine:
         inspect_hf_checkpoint(checkpoint, variant=self.variant)
         self._processor = JevProcessor.from_pretrained(checkpoint, max_length=2048, local_files_only=True)
         self._processor._prepare_frontend()
-        self._model = load_inference_model(checkpoint, device)
+        # Explicitly pass use_kernels=False so transformers>=5.3 never tries to fetch
+        # 'kernels-community/fla' from Hugging Face Hub in air-gapped offline mode.
+        self._model = JevForAudioDecision.from_pretrained(
+            checkpoint,
+            dtype=torch.float32 if device == "cpu" else torch.bfloat16,
+            device_map={"": device},
+            local_files_only=True,
+            attn_implementation="sdpa",
+            use_kernels=False,
+        )
         self._model.eval()
         self.ready = True
         logger.info("Resident HF Qwen-Audio-Jev ready in %.2fs", time.perf_counter() - started)

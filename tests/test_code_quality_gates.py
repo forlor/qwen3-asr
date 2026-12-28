@@ -387,3 +387,10 @@ def test_jev_server_imports_without_httpx():
         check=False,
     )
     assert res.returncode == 0, f"Importing jev.server failed without httpx:\n{res.stderr}"
+
+
+def test_jev_engine_disables_hub_kernels_for_offline_mode():
+    """Verify JevEngine.load passes use_kernels=False and local_files_only=True."""
+    src = Path("app/services/jev/engine.py").read_text(encoding="utf-8")
+    assert "use_kernels=False" in src
+    assert "local_files_only=True" in src
