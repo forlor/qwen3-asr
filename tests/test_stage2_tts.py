@@ -268,12 +268,16 @@ def test_tts_public_api_speech_clone_and_ws(tmp_path: Path):
 
 
 def test_entrypoint_toggles_tts_subprocess():
-    with patch.dict(os.environ, {"ENABLE_TTS": "false"}, clear=False):
+    with patch.dict(
+        os.environ, {"ENABLE_TTS": "false", "ENABLE_JEV": "false"}, clear=False
+    ):
         svcs = launcher.services()
         assert [s.name for s in svcs] == ["r2t2", "api"]
         assert "TTS_URL" not in svcs[1].env
 
-    with patch.dict(os.environ, {"ENABLE_TTS": "true"}, clear=False):
+    with patch.dict(
+        os.environ, {"ENABLE_TTS": "true", "ENABLE_JEV": "false"}, clear=False
+    ):
         svcs = launcher.services()
         assert [s.name for s in svcs] == ["r2t2", "tts", "api"]
         assert svcs[1].url == launcher.TTS_URL_HEALTH

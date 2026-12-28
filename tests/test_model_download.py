@@ -1,6 +1,8 @@
+import os
 import unittest
 from unittest.mock import patch
 
+from app.core.config import settings
 from app.services.asr.model_capabilities import ModelAsset, get_model_assets
 from app.utils.download_models import download_models
 
@@ -9,7 +11,12 @@ class ModelDownloadTest(unittest.TestCase):
     def test_punctuation_is_required_and_downloaded_to_its_local_directory(
         self,
     ) -> None:
-        asset = get_model_assets()[-1]
+        with (
+            patch.dict(os.environ, {"ENABLE_TTS": "false", "ENABLE_JEV": "false"}),
+            patch.object(settings, "ENABLE_TTS", False),
+            patch.object(settings, "ENABLE_JEV", False),
+        ):
+            asset = get_model_assets()[-1]
         self.assertEqual(asset.hub, "modelscope")
         self.assertEqual(asset.revision, "v2.0.4")
         self.assertEqual(len(asset.file_hashes), 3)
