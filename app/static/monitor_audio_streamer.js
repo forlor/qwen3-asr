@@ -1,9 +1,12 @@
 /**
  * Browser WebAudio streamers for AsrServe realtime monitoring:
- * 1) MicStreamer: live microphone capture via /realtime/recorder.js AudioWorklet (16kHz PCM16).
- * 2) FileRealtimeStreamer: streams arbitrarily large recordings (even 2-hour+ M4A/MP3) via
- *    HTMLAudioElement + AudioContext(16kHz) + stereo-to-mono downmix + AudioWorklet('recorder'),
- *    using <10MB RAM with instant start, live seeking, speed control, and FFmpeg fallback.
+ * 1) MicStreamer: live microphone capture -> 16kHz mono PCM16 frames (160ms).
+ * 2) FileRealtimeStreamer: streams arbitrarily large recordings (2-hour+ M4A/MP3) via
+ *    HTMLAudioElement + AudioContext(16kHz) + stereo-to-mono downmix, using <10MB RAM
+ *    with instant start, live seeking, speed control, and FFmpeg fallback.
+ *
+ * Works seamlessly on BOTH HTTPS/localhost (AudioWorklet) AND plain HTTP LAN origins
+ * where browser hides ctx.audioWorklet (automatic ScriptProcessorNode fallback).
  */
 
 const TARGET_SR = 16000;
@@ -40,6 +43,113 @@ function probeAudioMetadata(blobUrl, timeoutMs = 15000) {
   });
 }
 
+function downsampleTo16k(floatArr, srcRate) {
+  if (!srcRate || srcRate === TARGET_SR) return floatArr;
+  const ratio = srcRate / TARGET_SR;
+  const outLen = Math.max(1, Math.floor(floatArr.length / ratio));
+  const out = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const a = floatArr[idx] || 0;
+    const b = floatArr[Math.min(floatArr.length - 1, idx + 1)] || a;
+    out[i] = a + (b - a) * frac;
+  }
+  return out;
+}
+
+/**
+ * Attach 16kHz mono PCM16 capture to any WebAudio source node.
+ * Prefers AudioWorklet on secure contexts; falls back to ScriptProcessorNode on plain HTTP LAN.
+ */
+async function attachPcmCapture(ctx, sourceNode, { recorderUrl, onFrame, onStopped }) {
+  // Explicit stereo (L+R)/2 -> mono downmix so channel 1 is never dropped
+  const monoMix = ctx.createGain();
+  monoMix.channelCount = 1;
+  monoMix.channelCountMode = 'explicit';
+  monoMix.channelInterpretation = 'speakers';
+  sourceNode.connect(monoMix);
+
+  const canWorklet = Boolean(
+    ctx.audioWorklet &&
+    typeof ctx.audioWorklet.addModule === 'function' &&
+    ctx.sampleRate === TARGET_SR,
+  );
+  if (canWorklet) {
+    try {
+      await ctx.audioWorklet.addModule(recorderUrl);
+      const worklet = new AudioWorkletNode(ctx, 'recorder');
+      worklet.port.onmessage = ({ data }) => {
+        if (data === 'stopped') {
+          onStopped?.();
+          return;
+        }
+        if (data?.byteLength > 0) onFrame?.(data);
+      };
+      monoMix.connect(worklet);
+      worklet.connect(ctx.destination);
+      return {
+        requestStop: () => worklet.port.postMessage('stop'),
+        disconnect: () => {
+          worklet.port.onmessage = null;
+          worklet.disconnect();
+          monoMix.disconnect();
+        },
+      };
+    } catch {
+      // Fall through cleanly to ScriptProcessorNode if worklet fails to load
+    }
+  }
+
+  // Plain-HTTP-safe fallback (works on http://192.168.x.x without HTTPS / chrome://flags)
+  const proc = ctx.createScriptProcessor(2048, 1, 1);
+  const zeroGain = ctx.createGain();
+  zeroGain.gain.value = 0;
+
+  let frame = new Int16Array(CHUNK_SAMPLES);
+  let used = 0;
+  let stopped = false;
+
+  proc.onaudioprocess = (ev) => {
+    if (stopped) return;
+    const raw = ev.inputBuffer.getChannelData(0);
+    const mono = downsampleTo16k(raw, ctx.sampleRate);
+    for (let i = 0; i < mono.length; i++) {
+      const x = Math.max(-1, Math.min(1, mono[i]));
+      frame[used++] = Math.round(x * (x < 0 ? 32768 : 32767));
+      if (used === CHUNK_SAMPLES) {
+        onFrame?.(frame.buffer);
+        frame = new Int16Array(CHUNK_SAMPLES);
+        used = 0;
+      }
+    }
+  };
+
+  monoMix.connect(proc);
+  proc.connect(zeroGain);
+  zeroGain.connect(ctx.destination);
+
+  return {
+    requestStop: () => {
+      if (stopped) return;
+      stopped = true;
+      if (used > 0) {
+        onFrame?.(frame.slice(0, used).buffer);
+        used = 0;
+      }
+      onStopped?.();
+    },
+    disconnect: () => {
+      stopped = true;
+      proc.onaudioprocess = null;
+      proc.disconnect();
+      zeroGain.disconnect();
+      monoMix.disconnect();
+    },
+  };
+}
+
 export class MicStreamer {
   constructor({ onFrame, onStopped, onLevel, recorderUrl = './realtime/recorder.js' }) {
     this.onFrame = onFrame;
@@ -48,7 +158,7 @@ export class MicStreamer {
     this.recorderUrl = recorderUrl;
     this.stream = null;
     this.ctx = null;
-    this.node = null;
+    this.capture = null;
     this.analyser = null;
     this.rafId = null;
     this.stopping = false;
@@ -63,23 +173,17 @@ export class MicStreamer {
     });
     this.ctx = new AudioContext({ sampleRate: TARGET_SR });
     await this.ctx.resume();
-    await this.ctx.audioWorklet.addModule(this.recorderUrl);
 
     const source = this.ctx.createMediaStreamSource(this.stream);
     this.analyser = this.ctx.createAnalyser();
     this.analyser.fftSize = 256;
     source.connect(this.analyser);
 
-    this.node = new AudioWorkletNode(this.ctx, 'recorder');
-    this.node.port.onmessage = ({ data }) => {
-      if (data === 'stopped') {
-        this.onStopped?.();
-        return;
-      }
-      if (data?.byteLength > 0) this.onFrame?.(data);
-    };
-    source.connect(this.node);
-    this.node.connect(this.ctx.destination);
+    this.capture = await attachPcmCapture(this.ctx, source, {
+      recorderUrl: this.recorderUrl,
+      onFrame: (buf) => this.onFrame?.(buf),
+      onStopped: () => this.onStopped?.(),
+    });
     this._pumpLevel();
   }
 
@@ -98,7 +202,7 @@ export class MicStreamer {
   requestStop() {
     if (this.stopping) return;
     this.stopping = true;
-    this.node?.port.postMessage('stop');
+    this.capture?.requestStop();
   }
 
   async close() {
@@ -106,10 +210,10 @@ export class MicStreamer {
     this.rafId = null;
     this.analyser = null;
     this.stream?.getTracks().forEach((t) => t.stop());
-    this.node?.disconnect();
+    this.capture?.disconnect();
     if (this.ctx && this.ctx.state !== 'closed') await this.ctx.close();
     this.stream = null;
-    this.node = null;
+    this.capture = null;
     this.ctx = null;
   }
 }
@@ -124,8 +228,7 @@ export class FileRealtimeStreamer {
     this.ctx = null;
     this.mediaSrc = null;
     this.gain = null;
-    this.monoMix = null;
-    this.worklet = null;
+    this.capture = null;
     this.analyser = null;
     this.progressTimer = null;
     this.endTimer = null;
@@ -178,7 +281,6 @@ export class FileRealtimeStreamer {
 
     this.ctx = new AudioContext({ sampleRate: TARGET_SR });
     await this.ctx.resume();
-    await this.ctx.audioWorklet.addModule(recorderUrl);
 
     this.mediaSrc = this.ctx.createMediaElementSource(this.audioEl);
     this.analyser = this.ctx.createAnalyser();
@@ -190,20 +292,11 @@ export class FileRealtimeStreamer {
     this.mediaSrc.connect(this.gain);
     this.gain.connect(this.ctx.destination);
 
-    // Explicit stereo (L+R)/2 -> mono downmix before recorder worklet reads inputs[0][0]
-    this.monoMix = this.ctx.createGain();
-    this.monoMix.channelCount = 1;
-    this.monoMix.channelCountMode = 'explicit';
-    this.monoMix.channelInterpretation = 'speakers';
-
-    this.worklet = new AudioWorkletNode(this.ctx, 'recorder');
-    this.worklet.port.onmessage = ({ data }) => {
-      if (this.aborted || data === 'stopped') return;
-      if (data?.byteLength > 0) this.onFrame?.(data);
-    };
-    this.mediaSrc.connect(this.monoMix);
-    this.monoMix.connect(this.worklet);
-    this.worklet.connect(this.ctx.destination);
+    this.capture = await attachPcmCapture(this.ctx, this.mediaSrc, {
+      recorderUrl,
+      onFrame: (buf) => { if (!this.aborted) this.onFrame?.(buf); },
+      onStopped: null,
+    });
 
     const emitProgress = () => {
       if (!this.audioEl || this.aborted) return;
@@ -217,10 +310,9 @@ export class FileRealtimeStreamer {
       if (this.aborted) return;
       clearInterval(this.progressTimer);
       this.progressTimer = null;
-      this.worklet?.port.postMessage('stop');
+      this.capture?.requestStop();
       const total = this.durationSec || (Number.isFinite(this.audioEl?.duration) ? this.audioEl.duration : 0);
       this.onProgress?.(total, total);
-      // Send 0.8s trailing silence so server-side VAD flushes the final utterance cleanly
       let sent = 0;
       const flushSilence = () => {
         if (this.aborted) return;
@@ -284,16 +376,14 @@ export class FileRealtimeStreamer {
       this.audioEl.removeAttribute('src');
       this.audioEl.load();
     }
+    this.capture?.disconnect();
     this.mediaSrc?.disconnect();
     this.gain?.disconnect();
-    this.monoMix?.disconnect();
-    this.worklet?.disconnect();
     if (this.ctx && this.ctx.state !== 'closed') await this.ctx.close();
     this.audioEl = null;
+    this.capture = null;
     this.mediaSrc = null;
     this.gain = null;
-    this.monoMix = null;
-    this.worklet = null;
     this.ctx = null;
   }
 }

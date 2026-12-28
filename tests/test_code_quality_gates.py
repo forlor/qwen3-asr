@@ -440,6 +440,8 @@ def test_monitor_demo_routes_offline_and_xss_hygiene():
             assert host not in text, f"External CDN {host} found in {rel}"
         if rel.endswith(".js"):
             assert "innerHTML" not in text, f"innerHTML forbidden in {rel}"
+    streamer_js = Path("app/static/monitor_audio_streamer.js").read_text(encoding="utf-8")
+    assert "ctx.audioWorklet" in streamer_js and "createScriptProcessor" in streamer_js
 
 
 def test_low_clarity_near_far_talk_suppresses_false_positives_and_llm_hallucination(tmp_path: Path):
