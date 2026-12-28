@@ -438,3 +438,98 @@ def test_monitor_demo_routes_offline_and_xss_hygiene():
             assert host not in text, f"External CDN {host} found in {rel}"
         if rel.endswith(".js"):
             assert "innerHTML" not in text, f"innerHTML forbidden in {rel}"
+
+
+def test_low_clarity_near_far_talk_suppresses_false_positives_and_llm_hallucination(tmp_path: Path):
+    """Replay real measured intercom false positives vs genuine shouting & verify anti-hallucination."""
+    from app.services.monitor.fusion import evaluate_risk, review_with_llm
+    from app.services.translation import TranslationService, reset_translation_service_for_tests
+
+    # 1) Exact measured profile of low-clarity near/far intercom talk (demo-my6vq5gw & demo-my6vo2tl)
+    intercom_acoustic = {
+        "rms_db": -21.0,
+        "peak_db": -4.6,
+        "p98_db": -12.5,
+        "noise_floor_db": -31.0,
+        "estimated_snr_db": 15.0,
+        "hf_energy_ratio": 0.0,
+        "low_clarity_audio": True,
+        "anomalies": [],
+    }
+    intercom_jev = {
+        "conflict_shout": {"task": "noul", "label": "yes", "yes_prob": 0.96},
+        "whisper_covert": {"task": "noul", "label": "yes", "yes_prob": 0.72},
+        "abnormal_sound": {"task": "noul", "label": "yes", "yes_prob": 0.78},
+        "emotion_state": {"task": "choice", "label": "calm", "confidence": 0.50},
+    }
+    base = evaluate_risk(keyword_hits=[], jev_results=intercom_jev, acoustic_features=intercom_acoustic, text="")
+    assert base["risk_level"] in {"none", "low"}, f"Low-clarity intercom talk must not alert: {base}"
+
+    # 2) Even if LLM hallucinates CRITICAL 95 + violence_escape on empty text, guardrail blocks escalation
+    class _HallucinatingLLM:
+        is_configured = True
+
+        async def complete_json(self, **kwargs):
+            return {
+                "confirmed": True,
+                "is_false_positive": False,
+                "adjusted_risk_level": "critical",
+                "adjusted_risk_score": 95.0,
+                "implicit_categories": ["violence_escape", "collusion"],
+                "rationale": "hallucinated escalation",
+            }
+
+        async def aclose(self):
+            return None
+
+    reset_translation_service_for_tests(TranslationService(provider=_HallucinatingLLM()))
+    try:
+        updated, meta = asyncio.run(
+            review_with_llm(
+                text="",
+                keyword_hits=[],
+                jev_results=intercom_jev,
+                acoustic_features=intercom_acoustic,
+                base_assessment=base,
+            )
+        )
+        assert updated["risk_level"] == base["risk_level"]
+        assert updated["risk_score"] <= base["risk_score"]
+        assert "violence_escape" not in updated["categories"]
+        assert "collusion" not in updated["categories"]
+    finally:
+        reset_translation_service_for_tests(None)
+
+    # 3) Genuine loud shouting (live-rt-risk-01 profile, even without keywords) must still alert HIGH!
+    loud_shout_acoustic = {
+        "rms_db": -13.9,
+        "peak_db": -0.1,
+        "p98_db": -8.7,
+        "noise_floor_db": -35.2,
+        "estimated_snr_db": 25.0,
+        "hf_energy_ratio": 0.0,
+        "low_clarity_audio": False,
+        "anomalies": [],
+    }
+    loud_shout_jev = {
+        "conflict_shout": {"task": "noul", "label": "yes", "yes_prob": 0.98},
+        "emotion_state": {"task": "choice", "label": "angry", "confidence": 0.96},
+    }
+    real_risk = evaluate_risk(keyword_hits=[], jev_results=loud_shout_jev, acoustic_features=loud_shout_acoustic)
+    assert real_risk["risk_level"] in {"high", "critical"}, f"Real loud shouting must still alert: {real_risk}"
+
+    # 4) Rolling transcript window + session-wide cooldown in RealtimeMonitorBridge
+    mon = MonitorService(db_path=str(tmp_path / "mon_cd.db"), storage_dir=str(tmp_path / "al_cd"), seed_defaults=True)
+    try:
+        bridge = mon.create_realtime_bridge(session_id="sess-cd", cooldown_sec=15.0)
+        bridge.feed_audio(b"\x00" * (16000 * 2 * 4))
+        bridge.scan_delta("今天下午正常谈话没有问题")
+        bridge.finalize_utterance()
+        # After finalize_utterance() clears _utterance_text, recent_transcript still returns spoken context!
+        assert "正常谈话" in bridge.recent_transcript(0.0, 5.0)
+        # Session-wide cooldown suppresses repeated alerts even if categories mutate
+        assert bridge._should_emit_alert("medium", ["conflict"]) is True
+        assert bridge._should_emit_alert("medium", ["conflict", "abnormal_sound"]) is False
+        assert bridge._should_emit_alert("high", ["conflict"]) is True  # escalation allowed
+    finally:
+        mon.close()

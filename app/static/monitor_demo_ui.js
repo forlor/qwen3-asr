@@ -200,6 +200,7 @@ export class MonitorDashboardUI {
     $('mSpike').textContent = ac.loudness_spike_db !== undefined ? `+${ac.loudness_spike_db} dB` : '-- dB';
     $('mSil').textContent = ac.silence_ratio !== undefined ? `${Math.round(ac.silence_ratio * 100)}%` : '--%';
     const anoms = (ac.anomalies || []).map((a) => ANOMALY_CN[a] || a);
+    if (ac.low_clarity_audio) anoms.push('低清晰度抗误报已启用');
     $('mAnom').textContent = anoms.length ? anoms.join('、') : '无';
     this.updateRiskBanner(ev.risk_level, ev.risk_score, `最近研判窗口 ${ev.start_sec}s-${ev.end_sec}s`, jr.emotion_state?.label);
   }

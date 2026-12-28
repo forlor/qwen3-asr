@@ -58,6 +58,146 @@ def score_to_risk_level(score: float) -> str:
     return "none"
 
 
+def _add_cat(categories: list[str], cat: str) -> None:
+    if cat and cat not in categories:
+        categories.append(cat)
+
+
+def _score_keywords(
+    hits: list[dict[str, Any]], categories: list[str], reasons: list[str]
+) -> float:
+    kw_score = 0.0
+    seen_words: set[str] = set()
+    for hit in hits:
+        sev = str(hit.get("severity") or "medium").lower()
+        base_w = _KEYWORD_SEVERITY_WEIGHT.get(sev, 20.0)
+        word = str(hit.get("word") or "")
+        cat = str(hit.get("category") or "keyword")
+        _add_cat(categories, cat)
+        if word in seen_words:
+            kw_score += base_w * 0.25
+        else:
+            seen_words.add(word)
+            kw_score += base_w
+            match_type = "同音模糊" if hit.get("match_type") == "pinyin" else "精确"
+            reasons.append(
+                f"命中[{cat}/{sev}]敏感词“{word}”（{match_type}匹配：{hit.get('matched_text', word)}）"
+            )
+    return min(82.0, kw_score)
+
+
+def _noul_prob(jev: dict[str, Any], key: str) -> float:
+    entry = jev.get(key)
+    if not isinstance(entry, dict):
+        return 0.0
+    raw = entry.get("yes_prob")
+    if raw is not None:
+        return float(raw)
+    return 0.7 if entry.get("label") == "yes" else 0.0
+
+
+def _score_jev_signals(
+    jev: dict[str, Any],
+    acoustic: dict[str, Any],
+    has_keywords: bool,
+    categories: list[str],
+    reasons: list[str],
+) -> float:
+    score = 0.0
+    rms_db = float(acoustic["rms_db"]) if acoustic.get("rms_db") is not None else None
+    peak_db = float(acoustic["peak_db"]) if acoustic.get("peak_db") is not None else None
+    low_clarity = bool(acoustic.get("low_clarity_audio", False))
+    is_loud = rms_db is not None and peak_db is not None and rms_db >= -15.0 and peak_db >= -2.0
+    # Damp uncorroborated Jev heads on low-SNR / 8kHz narrowband / near-far-field recordings
+    trust = 0.42 if (low_clarity and not has_keywords and not is_loud) else 1.0
+
+    emo_entry = jev.get("emotion_state")
+    emo = str(emo_entry.get("label") or "").lower() if isinstance(emo_entry, dict) else ""
+    emo_conf = float(emo_entry.get("confidence") or 0.0) if isinstance(emo_entry, dict) else 0.0
+
+    conflict_p = _noul_prob(jev, "conflict_shout")
+    whisper_p = _noul_prob(jev, "whisper_covert")
+    near_far_conflict = (not has_keywords) and conflict_p >= 0.65 and whisper_p >= 0.60
+    calm_quiet_conflict = (
+        (not has_keywords) and emo == "calm" and emo_conf >= 0.45 and rms_db is not None and rms_db < -16.5
+    )
+
+    if conflict_p >= 0.6:
+        w = (25.0 + 25.0 * (conflict_p - 0.6) / 0.4) * trust
+        if near_far_conflict:
+            w *= 0.45
+        if calm_quiet_conflict:
+            w *= 0.40
+        score += w
+        if w >= 15.0:
+            _add_cat(categories, "conflict")
+            reasons.append(f"Jev 声学研判检测到激烈争吵/吼叫（概率 {conflict_p:.2f}）")
+
+    distress_p = _noul_prob(jev, "distress_cry")
+    if distress_p >= 0.6:
+        score += (35.0 + 25.0 * (distress_p - 0.6) / 0.4) * (0.70 if trust < 1.0 else 1.0)
+        _add_cat(categories, "distress")
+        reasons.append(f"Jev 声学研判检测到哭泣/尖叫/呼救（概率 {distress_p:.2f}）")
+
+    abnormal_p = _noul_prob(jev, "abnormal_sound")
+    if abnormal_p >= 0.6:
+        w = (24.0 + 20.0 * (abnormal_p - 0.6) / 0.4) * trust
+        score += w
+        if w >= 15.0:
+            _add_cat(categories, "abnormal_sound")
+            reasons.append(f"Jev 声学研判检测到拍桌/撞击/异响（概率 {abnormal_p:.2f}）")
+
+    whisper_thresh = 0.90 if (low_clarity and not has_keywords) else 0.78
+    if whisper_p >= whisper_thresh and not near_far_conflict:
+        w = (20.0 + 15.0 * (whisper_p - whisper_thresh) / max(0.05, 1.0 - whisper_thresh)) * trust
+        score += w
+        if w >= 14.0:
+            _add_cat(categories, "covert")
+            reasons.append(f"Jev 声学研判检测到刻意耳语/低声密谋（概率 {whisper_p:.2f}）")
+
+    tamper_p = _noul_prob(jev, "tamper_masking")
+    if tamper_p >= 0.6:
+        w = (24.0 + 18.0 * (tamper_p - 0.6) / 0.4) * trust
+        score += w
+        if w >= 15.0:
+            _add_cat(categories, "tamper")
+            reasons.append(f"Jev 声学研判检测到吹麦/遮挡麦克风干扰（概率 {tamper_p:.2f}）")
+
+    if isinstance(emo_entry, dict):
+        if emo in {"angry", "fearful"} and emo_conf >= 0.55:
+            score += 18.0 * trust
+            if trust >= 0.8 or emo_conf >= 0.8:
+                _add_cat(categories, "emotion")
+                reasons.append(f"Jev 情绪识别为高风险情绪 {emo}（置信度 {emo_conf:.2f}）")
+        elif emo in {"sad", "anxious"} and emo_conf >= 0.65:
+            score += 10.0 * trust
+            if trust >= 0.8:
+                _add_cat(categories, "emotion")
+                reasons.append(f"Jev 情绪识别为负面情绪 {emo}（置信度 {emo_conf:.2f}）")
+
+    quality_entry = jev.get("audio_quality")
+    if isinstance(quality_entry, dict) and quality_entry.get("score") is not None:
+        q_score = float(quality_entry["score"])
+        if q_score <= 2.0:
+            score += 18.0
+            _add_cat(categories, "audio_quality")
+            reasons.append(f"Jev 音质完整性评分过低（{q_score:.2f}/5），疑似录音异常或遮挡")
+
+    sev_entry = jev.get("risk_severity")
+    if isinstance(sev_entry, dict) and sev_entry.get("score") is not None:
+        r_score = float(sev_entry["score"])
+        if r_score >= 4.2:
+            score += 42.0
+            _add_cat(categories, "jev_risk")
+            reasons.append(f"Jev 综合安全风险评分极高（{r_score:.2f}/5）")
+        elif r_score >= 3.4:
+            score += 24.0
+            _add_cat(categories, "jev_risk")
+            reasons.append(f"Jev 综合安全风险评分偏高（{r_score:.2f}/5）")
+
+    return score
+
+
 def evaluate_risk(
     *,
     keyword_hits: Optional[list[dict[str, Any]]] = None,
@@ -70,116 +210,18 @@ def evaluate_risk(
     jev = dict(jev_results or {})
     acoustic = dict(acoustic_features or {})
 
-    score = 0.0
     categories: list[str] = []
     reasons: list[str] = []
+    score = _score_keywords(hits, categories, reasons)
+    score += _score_jev_signals(jev, acoustic, bool(hits), categories, reasons)
 
-    def _add_cat(cat: str) -> None:
-        if cat and cat not in categories:
-            categories.append(cat)
-
-    # 1) Keyword signals (capped so repeated minor hits don't artificially hit 100 alone)
-    kw_score = 0.0
-    seen_kw_words: set[str] = set()
-    for hit in hits:
-        sev = str(hit.get("severity") or "medium").lower()
-        base_w = _KEYWORD_SEVERITY_WEIGHT.get(sev, 20.0)
-        word = str(hit.get("word") or "")
-        cat = str(hit.get("category") or "keyword")
-        _add_cat(cat)
-        if word in seen_kw_words:
-            kw_score += base_w * 0.25
-        else:
-            seen_kw_words.add(word)
-            kw_score += base_w
-            match_type = "同音模糊" if hit.get("match_type") == "pinyin" else "精确"
-            reasons.append(
-                f"命中[{cat}/{sev}]敏感词“{word}”（{match_type}匹配：{hit.get('matched_text', word)}）"
-            )
-    score += min(82.0, kw_score)
-
-    # 2) Jev paralinguistic & audio-event signals
-    def _noul_prob(key: str) -> float:
-        entry = jev.get(key)
-        if not isinstance(entry, dict):
-            return 0.0
-        prob = float(entry.get("yes_prob") or 0.0)
-        if entry.get("label") == "yes" and prob < 0.65:
-            prob = max(prob, 0.7)
-        return prob
-
-    conflict_p = _noul_prob("conflict_shout")
-    if conflict_p >= 0.6:
-        score += 25.0 + 25.0 * (conflict_p - 0.6) / 0.4
-        _add_cat("conflict")
-        reasons.append(f"Jev 声学研判检测到激烈争吵/吼叫（概率 {conflict_p:.2f}）")
-
-    distress_p = _noul_prob("distress_cry")
-    if distress_p >= 0.6:
-        score += 35.0 + 25.0 * (distress_p - 0.6) / 0.4
-        _add_cat("distress")
-        reasons.append(f"Jev 声学研判检测到哭泣/尖叫/呼救（概率 {distress_p:.2f}）")
-
-    abnormal_p = _noul_prob("abnormal_sound")
-    if abnormal_p >= 0.6:
-        score += 24.0 + 20.0 * (abnormal_p - 0.6) / 0.4
-        _add_cat("abnormal_sound")
-        reasons.append(f"Jev 声学研判检测到拍桌/撞击/异响（概率 {abnormal_p:.2f}）")
-
-    whisper_p = _noul_prob("whisper_covert")
-    if whisper_p >= 0.78:
-        score += 20.0 + 15.0 * (whisper_p - 0.78) / 0.22
-        _add_cat("covert")
-        reasons.append(f"Jev 声学研判检测到刻意耳语/低声密谋（概率 {whisper_p:.2f}）")
-
-    tamper_p = _noul_prob("tamper_masking")
-    if tamper_p >= 0.6:
-        score += 24.0 + 18.0 * (tamper_p - 0.6) / 0.4
-        _add_cat("tamper")
-        reasons.append(f"Jev 声学研判检测到吹麦/遮挡麦克风干扰（概率 {tamper_p:.2f}）")
-
-    emotion_entry = jev.get("emotion_state")
-    if isinstance(emotion_entry, dict):
-        emo = str(emotion_entry.get("label") or "").lower()
-        emo_conf = float(emotion_entry.get("confidence") or 0.0)
-        if emo in {"angry", "fearful"} and emo_conf >= 0.55:
-            score += 18.0
-            _add_cat("emotion")
-            reasons.append(f"Jev 情绪识别为高风险情绪 {emo}（置信度 {emo_conf:.2f}）")
-        elif emo in {"sad", "anxious"} and emo_conf >= 0.65:
-            score += 10.0
-            _add_cat("emotion")
-            reasons.append(f"Jev 情绪识别为负面情绪 {emo}（置信度 {emo_conf:.2f}）")
-
-    quality_entry = jev.get("audio_quality")
-    if isinstance(quality_entry, dict) and quality_entry.get("score") is not None:
-        q_score = float(quality_entry["score"])
-        if q_score <= 2.0:
-            score += 18.0
-            _add_cat("audio_quality")
-            reasons.append(f"Jev 音质完整性评分过低（{q_score:.2f}/5），疑似录音异常或遮挡")
-
-    sev_entry = jev.get("risk_severity")
-    if isinstance(sev_entry, dict) and sev_entry.get("score") is not None:
-        r_score = float(sev_entry["score"])
-        if r_score >= 4.2:
-            score += 42.0
-            _add_cat("jev_risk")
-            reasons.append(f"Jev 综合安全风险评分极高（{r_score:.2f}/5）")
-        elif r_score >= 3.4:
-            score += 24.0
-            _add_cat("jev_risk")
-            reasons.append(f"Jev 综合安全风险评分偏高（{r_score:.2f}/5）")
-
-    # 3) Objective acoustic anomalies
     for anom in acoustic.get("anomalies") or []:
         entry = _ANOMALY_WEIGHTS.get(str(anom))
-        if entry is None:
-            continue
-        w, cat, desc = entry
-        score += w
-        _add_cat(cat)
-        reasons.append(desc)
+        if entry is not None:
+            w, cat, desc = entry
+            score += w
+            _add_cat(categories, cat)
+            reasons.append(desc)
 
     final_score = round(min(100.0, max(0.0, score)), 2)
     level = score_to_risk_level(final_score)
@@ -196,10 +238,12 @@ def evaluate_risk(
 
 
 _LLM_REVIEW_SYSTEM_PROMPT = """你是一名专业、严谨的司法与监所谈话语音风险研判复核专家。
-你会收到一段语音转写文本，以及系统初步检测到的敏感词命中、Jev 声学事件研判和客观声学特征。
-请结合完整上下文语义与声学证据进行二次复核，严格区分：
-1. 误报场景：例如民警政策宣讲、引用规章制度、否定/劝导语境、日常口头禅（如“笑死了”），应判定 is_false_positive=true 并大幅下调风险等级。
-2. 隐晦/暗语高危场景：即使未命中显式敏感词，但文本中存在隐晦自伤意愿、暗语串供、威胁报复或挟持企图，也应提升风险等级并在 implicit_categories 中标出。
+你会收到一段语音转写文本，以及系统初步检测到的敏感词命中、Jev 声学事件研判和客观声学特征（含信噪比、音量与低清晰度标记）。
+请结合完整上下文语义与声学证据进行二次复核，严格遵守以下原则：
+1. 语义误报抑制：例如民警政策宣讲、引用规章制度、否定/劝导语境、日常口头禅（如“笑死了”），应判定 is_false_positive=true 并大幅下调风险等级至 none 或 low。
+2. 声学音质误报抑制（极其重要）：真实谈话录音常存在“一近一远、一人清晰一人模糊、窄带压缩/底噪偏高（low_clarity_audio=true）”的情况，此时 Jev 声学模型容易把清晰说话人误判为 conflict_shout、把远场模糊说话人误判为 whisper_covert。
+   - 若 keyword_hits 为空，且 transcript 为空、极短日常片段或正常谈话内容，且音量并不极端（rms_db < -15），严禁仅凭 Jev 概率猜测“越狱/串供/暴力冲突”或把风险升级到 high/critical！应判定 is_false_positive=true 并降级为 none 或 low。
+3. 隐晦/暗语高危场景：仅当 transcript 中有明确可验证的文字证据表明自伤意愿、暗语串供、威胁报复或挟持企图时，才允许提升风险等级并在 implicit_categories 中标出。
 
 请只输出合法 JSON 对象，字段如下：
 {
@@ -207,7 +251,7 @@ _LLM_REVIEW_SYSTEM_PROMPT = """你是一名专业、严谨的司法与监所谈�
   "is_false_positive": true/false,
   "adjusted_risk_level": "none"|"low"|"medium"|"high"|"critical",
   "adjusted_risk_score": 0到100的数字,
-  "implicit_categories": ["可选隐晦风险类别，如 self_harm/collusion/violence_escape/contraband"],
+  "implicit_categories": ["仅在文本有明确证据时填写，如 self_harm/collusion/violence_escape/contraband"],
   "rationale": "简明中文研判理由（不超过80字）",
   "recommended_action": "处置建议（不超过60字）"
 }"""
@@ -245,7 +289,14 @@ async def review_with_llm(
             for h in keyword_hits[:20]
         ],
         "jev_results": jev_results,
-        "acoustic_anomalies": acoustic_features.get("anomalies", []),
+        "acoustic_summary": {
+            "rms_db": acoustic_features.get("rms_db"),
+            "peak_db": acoustic_features.get("peak_db"),
+            "noise_floor_db": acoustic_features.get("noise_floor_db"),
+            "estimated_snr_db": acoustic_features.get("estimated_snr_db"),
+            "low_clarity_audio": acoustic_features.get("low_clarity_audio", False),
+            "anomalies": acoustic_features.get("anomalies", []),
+        },
         "base_assessment": {
             "risk_level": base_assessment.get("risk_level"),
             "risk_score": base_assessment.get("risk_score"),
@@ -271,34 +322,46 @@ async def review_with_llm(
     categories = list(updated.get("categories") or [])
     reasons = list(updated.get("reasons") or [])
 
+    base_score = float(base_assessment.get("risk_score") or 0.0)
+    base_level = str(base_assessment.get("risk_level") or "none")
+    insufficient_text = (not keyword_hits) and (len(snippet) < 8)
+    low_clarity_no_kw = bool(acoustic_features.get("low_clarity_audio")) and (not keyword_hits)
+
+    parsed_score: Optional[float] = None
+    try:
+        if review.get("adjusted_risk_score") is not None:
+            parsed_score = round(min(100.0, max(0.0, float(review["adjusted_risk_score"]))), 2)
+    except (TypeError, ValueError):
+        parsed_score = None
+
     adj_level = str(review.get("adjusted_risk_level") or "").strip().lower()
+    if insufficient_text or low_clarity_no_kw:
+        if parsed_score is not None and parsed_score > base_score:
+            parsed_score = base_score
+        if adj_level in RISK_ORDER and RISK_ORDER[adj_level] > RISK_ORDER.get(base_level, 0):
+            adj_level = base_level
+
     if adj_level in RISK_ORDER:
         updated["risk_level"] = adj_level
-    raw_adj_score = review.get("adjusted_risk_score")
-    try:
-        if raw_adj_score is not None:
-            updated["risk_score"] = round(
-                min(100.0, max(0.0, float(raw_adj_score))), 2
-            )
-            if adj_level not in RISK_ORDER:
-                updated["risk_level"] = score_to_risk_level(updated["risk_score"])
-    except (TypeError, ValueError):
-        pass
+    if parsed_score is not None:
+        updated["risk_score"] = parsed_score
+        if adj_level not in RISK_ORDER:
+            updated["risk_level"] = score_to_risk_level(parsed_score)
 
-    for cat in review.get("implicit_categories") or []:
-        cat_str = str(cat).strip()
-        if cat_str and cat_str not in categories:
-            categories.append(cat_str)
+    implicit_cats = [] if insufficient_text else (review.get("implicit_categories") or [])
+    for cat in implicit_cats:
+        _add_cat(categories, str(cat).strip())
     updated["categories"] = categories
 
     rationale = str(review.get("rationale") or "").strip()
     if rationale:
         reasons.append(f"大模型语义复核：{rationale}")
         updated["reasons"] = reasons
-        if review.get("is_false_positive"):
-            updated["summary"] = f"大模型复核判定误报并降级：{rationale}"
-        else:
-            updated["summary"] = "；".join(reasons[:4])
+        updated["summary"] = (
+            f"大模型复核判定误报并降级：{rationale}"
+            if review.get("is_false_positive")
+            else "；".join(reasons[:4])
+        )
 
     rec_action = str(review.get("recommended_action") or "").strip()
     if rec_action:
@@ -310,7 +373,7 @@ async def review_with_llm(
         "is_false_positive": bool(review.get("is_false_positive", False)),
         "adjusted_risk_level": updated["risk_level"],
         "adjusted_risk_score": updated["risk_score"],
-        "implicit_categories": review.get("implicit_categories") or [],
+        "implicit_categories": implicit_cats,
         "rationale": rationale,
     }
     return updated, review_meta

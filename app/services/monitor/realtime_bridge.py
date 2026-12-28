@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import logging
 import time
 from typing import Any, Optional
@@ -11,7 +12,7 @@ from app.core.metrics import get_metrics
 from app.services.jev import DEFAULT_REALTIME_PRESETS, get_jev_service
 
 from .acoustic import extract_acoustic_features
-from .fusion import evaluate_risk, review_with_llm, risk_level_meets_threshold
+from .fusion import RISK_ORDER, evaluate_risk, review_with_llm, risk_level_meets_threshold
 
 logger = logging.getLogger(__name__)
 
@@ -65,9 +66,12 @@ class RealtimeMonitorBridge:
         self._bytes_since_any_eval = 0
         self._total_audio_bytes = 0
         self._utterance_text = ""
+        self._recent_transcript: deque[tuple[float, str]] = deque(maxlen=120)
         self._seen_hit_keys: set[tuple[str, str, int]] = set()
         self._utterance_hits: list[dict[str, Any]] = []
         self._last_alert_ts_by_key: dict[str, float] = {}
+        self._last_any_alert_ts: Optional[float] = None
+        self._last_any_alert_rank: int = 0
         self.jev_degraded = False
 
     @property
@@ -136,12 +140,37 @@ class RealtimeMonitorBridge:
             get_metrics().inc_monitor_keyword_hits(len(new_hits))
         return new_hits
 
+    def _append_recent_transcript(self, text: str) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        now_sec = self.total_audio_sec
+        self._recent_transcript.append((now_sec, cleaned))
+        cutoff = now_sec - 18.0
+        while self._recent_transcript and self._recent_transcript[0][0] < cutoff:
+            self._recent_transcript.popleft()
+
+    def recent_transcript(self, start_sec: float, end_sec: float) -> str:
+        """Return rolling transcript spoken during [start_sec - 2s, end_sec] for Jev/LLM context."""
+        lo = max(0.0, start_sec - 2.0)
+        parts = [txt for ts, txt in self._recent_transcript if lo <= ts <= end_sec + 1.0]
+        if self._utterance_text.strip():
+            parts.append(self._utterance_text.strip())
+        # Preserve order without trivial adjacent duplicate
+        deduped: list[str] = []
+        for p in parts:
+            if not deduped or deduped[-1] != p:
+                deduped.append(p)
+        return " ".join(deduped)[-600:]
+
     def scan_delta(self, delta_text: str) -> list[dict[str, Any]]:
         """Incrementally scan streaming ASR delta text in strict O(1) time per chunk."""
-        if not delta_text or not self.enable_keywords:
+        if not delta_text:
             return []
         prev_len = len(self._utterance_text)
         self._utterance_text += delta_text
+        if not self.enable_keywords:
+            return []
         detector = getattr(self._monitor, "detector", None)
         max_kw = int(getattr(detector, "max_keyword_length", 12)) if detector is not None else 12
         overlap = max(16, max_kw * 2 + 2)
@@ -151,26 +180,43 @@ class RealtimeMonitorBridge:
     def finalize_utterance(self, final_text: str = "") -> tuple[list[dict[str, Any]], str, list[dict[str, Any]]]:
         """Finalize utterance, returning (new_hits, excerpt, all_utterance_hits) and resetting buffer."""
         new_hits: list[dict[str, Any]] = []
-        if final_text and final_text != self._utterance_text and self.enable_keywords:
+        if final_text and final_text != self._utterance_text:
             self._utterance_text = final_text
-            new_hits = self._scan_tail(0)
+            if self.enable_keywords:
+                new_hits = self._scan_tail(0)
         excerpt = self._utterance_text
+        self._append_recent_transcript(excerpt)
         all_hits = list(self._utterance_hits)
         self._utterance_text = ""
         self._seen_hit_keys.clear()
         self._utterance_hits.clear()
         return new_hits, excerpt, all_hits
 
-    def _should_emit_alert(self, risk_level: str, categories: list[str]) -> bool:
+    def _should_emit_alert(
+        self, risk_level: str, categories: list[str], *, has_new_keywords: bool = False
+    ) -> bool:
         if not risk_level_meets_threshold(risk_level, self.alert_threshold):
             return False
         now = time.monotonic()
+        rank = RISK_ORDER.get(risk_level, 0)
+        effective_cooldown = min(self.cooldown_sec, 3.0) if risk_level == "critical" else self.cooldown_sec
+
+        # Session-wide flood guard: avoid spamming repeated alerts every 3s when LLM mutates categories
+        if (
+            self._last_any_alert_ts is not None
+            and (now - self._last_any_alert_ts) < effective_cooldown
+            and rank <= self._last_any_alert_rank
+            and not has_new_keywords
+        ):
+            return False
+
         dedup_key = f"{risk_level}:{','.join(sorted(categories[:3]))}"
         last_ts = self._last_alert_ts_by_key.get(dedup_key)
-        effective_cooldown = min(self.cooldown_sec, 3.0) if risk_level == "critical" else self.cooldown_sec
         if last_ts is not None and (now - last_ts) < effective_cooldown:
             return False
         self._last_alert_ts_by_key[dedup_key] = now
+        self._last_any_alert_ts = now
+        self._last_any_alert_rank = rank
         return True
 
     async def evaluate_window(
@@ -193,9 +239,9 @@ class RealtimeMonitorBridge:
                 dur = float(len(pcm_bytes)) / float(self.sample_rate * 2)
                 start_sec = round(max(0.0, end_sec - dur), 3)
 
-        # Periodic checks inspect current utterance hits without clearing them before utterance_end!
+        # Periodic checks inspect current utterance hits AND rolling 12s transcript context!
         hits = list(extra_hits) if extra_hits is not None else list(self._utterance_hits)
-        excerpt = transcript_excerpt or self._utterance_text
+        excerpt = (transcript_excerpt or "").strip() or self.recent_transcript(start_sec, end_sec)
         acoustic = extract_acoustic_features(pcm_bytes, self.sample_rate, text=excerpt)
 
         jev_results: dict[str, Any] = {}
@@ -246,7 +292,9 @@ class RealtimeMonitorBridge:
                 }
             )
 
-        if self._should_emit_alert(assessment["risk_level"], assessment["categories"]):
+        if self._should_emit_alert(
+            assessment["risk_level"], assessment["categories"], has_new_keywords=bool(hits)
+        ):
             alert_dict = await self._monitor.record_alert_async(
                 source="realtime",
                 session_id=self.session_id,
