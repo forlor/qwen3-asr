@@ -62,6 +62,11 @@ class StreamMonitorConfig(BaseModel):
     session_id: Optional[str] = None
 
 
+class StreamTextCorrectionConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    enabled: bool = False
+
+
 class StreamConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     context: str = Field(default="", max_length=MAX_CONTEXT_CHARACTERS)
@@ -69,6 +74,7 @@ class StreamConfig(BaseModel):
     translation: Optional[StreamTranslationConfig] = None
     tts: Optional[StreamTTSConfig] = None
     monitor: Optional[StreamMonitorConfig] = None
+    text_correction: Optional[StreamTextCorrectionConfig] = None
 
     def _normalized_hotwords(self) -> str:
         if self.hotwords is None:

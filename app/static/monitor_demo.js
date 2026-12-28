@@ -125,6 +125,10 @@ async function handleWsEvent(ev) {
     try { await startActiveStreamer(); } catch (err) { await cleanupSession(err.message || String(err), true); }
     return;
   }
+  if (ev.type === 'asr_corrected' && ev.utterance !== undefined) {
+    ui.applyCorrectedText(ev.utterance, ev.text, ev.raw_text);
+    return;
+  }
   if (ev.type === 'sensitive_hit') { ui.addSensitiveHits(ev.utterance, ev.hits); return; }
   if (ev.type === 'jev_decision') { ui.updateJevAndAcoustics(ev); return; }
   if (ev.type === 'risk_alert' && ev.alert) { ui.addAlertCard(ev.alert); return; }
@@ -158,6 +162,7 @@ async function startSession() {
     ws.send(JSON.stringify({
       context: 'Languages: zh',
       ...(hotwords ? { hotwords } : {}),
+      text_correction: { enabled: Boolean($('cfgCorrect')?.checked) },
       monitor: {
         enabled: true,
         scene: $('cfgScene').value,

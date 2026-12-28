@@ -77,6 +77,9 @@ async def pipeline_offline(
     word_timestamps: bool = Form(default=False),
     hotwords: Optional[str] = Form(default=None),
     prompt: Optional[str] = Form(default=None),
+    enable_text_correction: bool = Form(
+        default=False, description="是否开启大模型对话上下文语义纠错（纠偏同音别字/方言/专有名词）"
+    ),
     # 3. 翻译开关与参数
     enable_translation: bool = Form(
         default=False, description="是否开启翻译（默认 false）"
@@ -187,11 +190,11 @@ async def pipeline_offline(
         )
 
     # Pre-validate downstream services before burning GPU time on ASR.
-    if enable_translation and not get_translation_service().is_configured:
+    if (enable_translation or enable_text_correction) and not get_translation_service().is_configured:
         return JSONResponse(
             content=create_error_response(
                 error_code="SERVICE_UNAVAILABLE",
-                message="Translation backend not configured (set TRANSLATION_API_BASE)",
+                message="LLM/Translation backend not configured (set TRANSLATION_API_BASE)",
             ),
             status_code=503,
         )
@@ -272,6 +275,9 @@ async def pipeline_offline(
             translation_glossary=glossary_dict,
             translation_context=translation_context,
             translate_segments=translate_segments,
+            enable_text_correction=enable_text_correction,
+            text_correction_scene=monitor_scene if enable_monitor else "general",
+            text_correction_hotwords=hotwords or "",
             enable_tts=enable_tts,
             tts_source=tts_source,
             tts_voice=tts_voice,
@@ -344,6 +350,7 @@ async def create_pipeline_job(
     word_timestamps: bool = Form(default=False),
     hotwords: Optional[str] = Form(default=None),
     prompt: Optional[str] = Form(default=None),
+    enable_text_correction: bool = Form(default=False),
     enable_translation: bool = Form(default=False),
     translation_direction: Literal["auto", "zh2en", "en2zh"] = Form(default="auto"),
     translation_glossary: Optional[str] = Form(default=None),
@@ -416,11 +423,11 @@ async def create_pipeline_job(
             status_code=400,
         )
 
-    if enable_translation and not get_translation_service().is_configured:
+    if (enable_translation or enable_text_correction) and not get_translation_service().is_configured:
         return JSONResponse(
             content=create_error_response(
                 error_code="SERVICE_UNAVAILABLE",
-                message="Translation backend not configured (set TRANSLATION_API_BASE)",
+                message="LLM/Translation backend not configured (set TRANSLATION_API_BASE)",
             ),
             status_code=503,
         )
@@ -443,6 +450,7 @@ async def create_pipeline_job(
                 )
 
     pipeline_cfg = {
+        "enable_text_correction": enable_text_correction,
         "enable_translation": enable_translation,
         "translation_direction": translation_direction,
         "translation_glossary": glossary_dict,

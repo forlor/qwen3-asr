@@ -146,18 +146,36 @@ export class MonitorDashboardUI {
     }
     const text = entry.text;
     const words = [...this.hitWords].filter(Boolean).sort((a, b) => b.length - a.length);
-    if (!words.length) { line.appendChild(document.createTextNode(text)); return; }
-    const re = new RegExp(`(${words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`, 'gi');
-    let last = 0;
-    for (const m of text.matchAll(re)) {
-      if (m.index > last) line.appendChild(document.createTextNode(text.slice(last, m.index)));
-      const mark = document.createElement('mark');
-      mark.className = 'kw-hit';
-      mark.textContent = m[0];
-      line.appendChild(mark);
-      last = m.index + m[0].length;
+    if (!words.length) {
+      line.appendChild(document.createTextNode(text));
+    } else {
+      const re = new RegExp(`(${words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`, 'gi');
+      let last = 0;
+      for (const m of text.matchAll(re)) {
+        if (m.index > last) line.appendChild(document.createTextNode(text.slice(last, m.index)));
+        const mark = document.createElement('mark');
+        mark.className = 'kw-hit';
+        mark.textContent = m[0];
+        line.appendChild(mark);
+        last = m.index + m[0].length;
+      }
+      if (last < text.length) line.appendChild(document.createTextNode(text.slice(last)));
     }
-    if (last < text.length) line.appendChild(document.createTextNode(text.slice(last)));
+    if (entry.corrected) {
+      const tag = document.createElement('span');
+      tag.className = 'muted';
+      tag.textContent = ' [已纠错]';
+      if (entry.rawText) tag.title = `原转写：${entry.rawText}`;
+      line.appendChild(tag);
+    }
+  }
+
+  applyCorrectedText(uttIdx, text, rawText) {
+    const u = this._ensureUtterance(uttIdx);
+    u.text = text || '';
+    u.corrected = true;
+    u.rawText = rawText || '';
+    this._renderUtterance(uttIdx);
   }
 
   setSpeaker(uttIdx, speaker) {

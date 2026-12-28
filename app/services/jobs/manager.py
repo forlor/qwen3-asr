@@ -467,6 +467,10 @@ class AsyncJobManager:
                     translation_glossary=pipeline_cfg.get("translation_glossary") or {},
                     translation_context=str(pipeline_cfg.get("translation_context") or ""),
                     translate_segments=bool(pipeline_cfg.get("translate_segments", True)),
+                    enable_text_correction=bool(
+                        pipeline_cfg.get("enable_text_correction", False)
+                    ),
+                    text_correction_scene=str(pipeline_cfg.get("monitor_scene") or "general"),
                     enable_tts=enable_tts,
                     tts_source=str(pipeline_cfg.get("tts_source") or "auto"),
                     tts_voice=pipeline_cfg.get("tts_voice"),

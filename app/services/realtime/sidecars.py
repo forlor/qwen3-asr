@@ -9,6 +9,7 @@ from contextlib import suppress
 from typing import Any, Awaitable, Callable, Optional
 
 from app.core.exceptions import APIException
+from app.services.asr.text_corrector import RealtimeTextCorrectionWorker
 from app.services.jev import get_jev_service
 from app.services.monitor import RealtimeMonitorBridge, get_monitor_service
 from app.services.translation import RealtimeTranslationBridge, get_translation_service
@@ -115,6 +116,33 @@ def _build_monitor(config: StreamConfig) -> Optional[RealtimeMonitorBridge]:
     )
 
 
+def _build_text_corrector(
+    config: StreamConfig, monitor_bridge: Optional[RealtimeMonitorBridge]
+) -> Optional[RealtimeTextCorrectionWorker]:
+    if not (config.text_correction and config.text_correction.enabled):
+        return None
+    if not get_translation_service().is_configured:
+        raise StreamError(
+            "text_correction_unavailable",
+            "ASR semantic correction requested but TRANSLATION_API_BASE is not configured",
+            503,
+        )
+    scene = (
+        config.monitor.scene
+        if (config.monitor and config.monitor.enabled)
+        else "general"
+    )
+    return RealtimeTextCorrectionWorker(
+        scene=scene,
+        hotwords=config._normalized_hotwords(),
+        on_corrected=(
+            monitor_bridge.update_utterance_text
+            if monitor_bridge is not None
+            else None
+        ),
+    )
+
+
 class RealtimeSidecarRunner:
     """Manages optional speaker, translation, TTS, and monitor workers for one WS session."""
 
@@ -124,6 +152,7 @@ class RealtimeSidecarRunner:
             config, has_translator=self.translator is not None
         )
         self.monitor_bridge = _build_monitor(config)
+        self.text_corrector = _build_text_corrector(config, self.monitor_bridge)
         max_spk = None
         if config.monitor and config.monitor.enabled:
             from app.services.monitor.scenes import get_scene_profile
@@ -166,6 +195,7 @@ class RealtimeSidecarRunner:
             translation=self.translator is not None,
             tts=self.tts_bridge is not None,
             monitor=self.monitor_bridge is not None,
+            text_correction=self.text_corrector is not None,
         )
         if self.tts_bridge is not None:
             payload["tts_voice"] = self.tts_bridge.voice_id
@@ -181,6 +211,8 @@ class RealtimeSidecarRunner:
             asyncio.create_task(self._run_tts(send_fn)),
             asyncio.create_task(self._run_monitor(send_fn)),
         ]
+        if self.text_corrector is not None:
+            self._tasks.append(asyncio.create_task(self.text_corrector.run(send_fn)))
 
     async def close(self) -> None:
         for task in self._tasks:
@@ -212,6 +244,8 @@ class RealtimeSidecarRunner:
 
         if delta and self.tts_bridge is not None and not self.tts_feed_from_translation:
             self._asr_buffers[utt_idx] = self._asr_buffers.get(utt_idx, "") + delta
+        if delta and self.text_corrector is not None:
+            self.text_corrector.on_delta(utt_idx, delta)
         if delta and self.monitor_bridge is not None:
             new_hits = self.monitor_bridge.scan_delta(delta)
             if new_hits:
@@ -231,6 +265,8 @@ class RealtimeSidecarRunner:
                 utt_text = self._asr_buffers.pop(utt_idx, "").strip()
                 if utt_text:
                     await asyncio.wait_for(self._tts_queue.put((utt_idx, utt_text)), 10)
+            if self.text_corrector is not None:
+                self.text_corrector.on_utterance_end(utt_idx)
             if self.monitor_bridge is not None:
                 fin_hits, excerpt, all_hits = self.monitor_bridge.finalize_utterance(
                     utterance_idx=utt_idx
@@ -284,6 +320,8 @@ class RealtimeSidecarRunner:
             await asyncio.wait_for(self._tts_done.wait(), 60)
         await asyncio.wait_for(self._speaker_done.wait(), 30)
         trailing_speakers = self.speakers.ready()
+        if self.text_corrector is not None:
+            await self.text_corrector.flush()
         if self.monitor_bridge is not None:
             if self.monitor_bridge.has_unevaluated_tail():
                 utt_idx = int(final_event.get("utterance", 0))

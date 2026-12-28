@@ -85,6 +85,14 @@ class _RollingTranscriptBuffer:
             if item[1] == utt_idx:
                 item[2] = speaker
 
+    def update_text(self, utt_idx: int, new_text: str) -> None:
+        cleaned = (new_text or "").strip()
+        if not cleaned:
+            return
+        for item in self._items:
+            if item[1] == utt_idx:
+                item[3] = cleaned
+
     def query(
         self, start_sec: float, end_sec: float, current_utterance: str, *, long_context: bool = False
     ) -> str:
@@ -174,6 +182,10 @@ class RealtimeMonitorBridge:
         """Backfill Nemotron speaker label onto closed utterances in the 90s context buffer."""
         if speaker:
             self._transcript_history.attach_speaker(utterance_idx, speaker)
+
+    def update_utterance_text(self, utterance_idx: int, corrected_text: str) -> None:
+        """Backfill LLM-corrected text onto an utterance in the 90s rolling context."""
+        self._transcript_history.update_text(utterance_idx, corrected_text)
 
     def has_unevaluated_tail(self) -> bool:
         """True if un-evaluated audio (>= 0.5s) or pending utterance text/hits remain at session end."""

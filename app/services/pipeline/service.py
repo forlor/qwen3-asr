@@ -40,6 +40,9 @@ async def run_post_asr_pipeline(
     translation_glossary: Optional[dict[str, str]] = None,
     translation_context: str = "",
     translate_segments: bool = True,
+    enable_text_correction: bool = False,
+    text_correction_scene: str = "general",
+    text_correction_hotwords: str = "",
     enable_tts: bool = False,
     tts_source: str = "auto",
     tts_voice: Optional[str] = None,
@@ -87,6 +90,31 @@ async def run_post_asr_pipeline(
     src_lang_req, tgt_lang_req = resolve_direction_langs(translation_direction)
     timings_ms: dict[str, float] = {"asr": round(asr_elapsed_ms, 2)}
     total_started = time.perf_counter()
+
+    # Optional Stage 1.5: Dialogue-context semantic ASR correction before MT/TTS/Monitor
+    text_correction_block: dict[str, Any] = {"enabled": False}
+    if enable_text_correction:
+        from app.services.asr.text_corrector import correct_transcript_segments
+
+        tc_start = time.perf_counter()
+        raw_full = str(asr_payload.get("text") or "")
+        orig_segs = list(asr_payload.get("segments") or [])
+        upd_segs, upd_full, changed_cnt, tc_degraded = await correct_transcript_segments(
+            orig_segs,
+            full_text=raw_full,
+            scene=text_correction_scene,
+            hotwords=text_correction_hotwords,
+        )
+        asr_payload["segments"] = upd_segs
+        if upd_full and upd_full != raw_full:
+            asr_payload["raw_text"] = raw_full
+            asr_payload["text"] = upd_full
+        timings_ms["text_correction"] = round((time.perf_counter() - tc_start) * 1000.0, 2)
+        text_correction_block = {
+            "enabled": True,
+            "corrected_segments": changed_cnt,
+            "degraded": tc_degraded,
+        }
 
     # Stage 2: Optional Translation
     translation_block: dict[str, Any] = {"enabled": False}
@@ -323,6 +351,7 @@ async def run_post_asr_pipeline(
 
     result = {
         "asr": asr_payload,
+        "text_correction": text_correction_block,
         "translation": translation_block,
         "tts": tts_block,
         "monitor": monitor_block,

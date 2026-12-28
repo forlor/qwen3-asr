@@ -49,6 +49,7 @@ def test_ast_no_god_classes_or_god_functions():
         Path("app/services/realtime/gateway.py"),
         Path("app/services/realtime/sidecars.py"),
         Path("app/services/realtime/speakers.py"),
+        Path("app/services/asr/text_corrector.py"),
         Path("app/utils/diarization_audio.py"),
         Path("app/api/v1/demo.py"),
     ]
@@ -1277,3 +1278,116 @@ def test_hotword_echo_guard_scene_context_and_speaker_stability():
     env_text = Path(".env").read_text(encoding="utf-8")
     assert "REALTIME_VAD_MIN_SILENCE_MS=500" in env_text
     assert "自伤自残" not in env_text and "串供" not in env_text
+
+
+def test_asr_semantic_text_correction_realtime_and_offline(tmp_path: Path):
+    """Verify Qwen3.8-Flash dialogue semantic ASR correction across realtime worker, batch, and config."""
+    import json
+    from app.services.asr.text_corrector import (
+        RealtimeTextCorrectionWorker,
+        _is_safe_correction,
+        correct_transcript_segments,
+        correct_utterance_text,
+    )
+    from app.services.realtime.protocol import StreamConfig
+    from app.services.translation import TranslationService
+
+    class _FakeCorrectionProvider:
+        is_configured = True
+
+        def __init__(self, fail: bool = False) -> None:
+            self.calls = 0
+            self.fail = fail
+
+        async def complete_json(self, *, system_prompt: str, user_prompt: str, max_tokens: int = 512):
+            self.calls += 1
+            if self.fail:
+                raise RuntimeError("LLM timeout")
+            payload = json.loads(user_prompt)
+            if "items" in payload:
+                out = []
+                for it in payload["items"]:
+                    txt = it["text"]
+                    if "中华数据" in txt:
+                        txt = txt.replace("中华数据的数", "中华书局的书")
+                    elif "陶红锦" in txt:
+                        txt = txt.replace("陶红锦", "陶弘景")
+                    out.append({"id": it["id"], "corrected": txt})
+                return {"items": out}
+            txt = payload["text"]
+            return {"corrected": txt.replace("中华数据的数", "中华书局的书")}
+
+        async def aclose(self):
+            return None
+
+    svc = TranslationService(provider=_FakeCorrectionProvider())
+    # 1) Single-utterance correction uses history, skips tiny filler, guards length hallucinations, degrades cleanly
+    corr, changed = asyncio.run(
+        correct_utterance_text(
+            "这是中华数据的数",
+            history=["一般都在中华书局的书上面能找着"],
+            scene="family_call",
+            service=svc,
+        )
+    )
+    assert changed is True and corr == "这是中华书局的书"
+    same, changed_tiny = asyncio.run(correct_utterance_text("好的", service=svc))
+    assert changed_tiny is False and same == "好的" and svc.provider.calls == 1
+    assert _is_safe_correction("陶红锦就是近代的", "这是一段完全无关的特别长的大模型胡乱改写和扩写内容总结如下" * 3) is False
+
+    failing_svc = TranslationService(provider=_FakeCorrectionProvider(fail=True))
+    fallback_txt, fallback_changed = asyncio.run(correct_utterance_text("今天吃什么", service=failing_svc))
+    assert fallback_changed is False and fallback_txt == "今天吃什么"
+
+    # 2) Batch offline segment correction runs 1 batch call, preserves raw_text, updates full text
+    segs = [
+        {"id": 0, "text": "一般都在中华书局的书"},
+        {"id": 1, "text": "陶红锦就是近代陶红锦住下的书"},
+        {"id": 2, "text": "这是中华数据的数"},
+    ]
+    upd_segs, upd_full, count, degraded = asyncio.run(
+        correct_transcript_segments(segs, scene="family_call", service=svc)
+    )
+    assert degraded is False and count == 2
+    assert upd_segs[1]["raw_text"] == "陶红锦就是近代陶红锦住下的书"
+    assert "陶弘景" in upd_full and "中华书局的书" in upd_full
+
+    # 3) RealtimeTextCorrectionWorker emits asr_corrected and backfills RealtimeMonitorBridge history
+    mon = MonitorService(db_path=str(tmp_path / "mon_tc.db"), storage_dir=str(tmp_path / "al_tc"), seed_defaults=False)
+    try:
+        bridge = mon.create_realtime_bridge(session_id="sess-tc", scene="family_call", enable_jev=False)
+        bridge.scan_delta("这是中华数据的数")
+        bridge.finalize_utterance(utterance_idx=0)
+        sent_events: list[dict] = []
+
+        async def _send(*ev):
+            sent_events.extend(ev)
+
+        worker = RealtimeTextCorrectionWorker(
+            scene="family_call",
+            on_corrected=bridge.update_utterance_text,
+            service=svc,
+        )
+
+        async def _run_worker():
+            task = asyncio.create_task(worker.run(_send))
+            worker.on_delta(0, "这是中华数据的数")
+            worker.on_utterance_end(0)
+            await worker.flush()
+            await task
+
+        asyncio.run(_run_worker())
+        assert len(sent_events) == 1
+        assert sent_events[0]["type"] == "asr_corrected"
+        assert sent_events[0]["text"] == "这是中华书局的书"
+        assert "中华书局的书" in bridge.recent_transcript(0.0, 5.0, long_context=True)
+    finally:
+        mon.close()
+
+    # 4) StreamConfig strips text_correction, jobs/manager forwards enable_text_correction, UI wired safely
+    cfg = StreamConfig.model_validate({"context": "Languages: zh", "text_correction": {"enabled": True}})
+    assert cfg.upstream_payload() == {"context": "Languages: zh"}
+    assert "enable_text_correction" in Path("app/services/jobs/manager.py").read_text(encoding="utf-8")
+    assert "cfgCorrect" in Path("app/static/monitor_demo.html").read_text(encoding="utf-8")
+    assert "asr_corrected" in Path("app/static/monitor_demo.js").read_text(encoding="utf-8")
+    assert "applyCorrectedText" in Path("app/static/monitor_demo_ui.js").read_text(encoding="utf-8")

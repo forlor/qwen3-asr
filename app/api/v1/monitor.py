@@ -88,6 +88,7 @@ async def monitor_analyze(
     enable_jev: bool = Form(default=True),
     strict_jev: bool = Form(default=False),
     jev_presets: Optional[str] = Form(default=None),
+    enable_text_correction: bool = Form(default=False),
     enable_llm_review: bool = Form(default=False),
     scene: Literal["general", "dorm", "interview", "family_call"] = Form(default="general"),
     alert_threshold: Literal["low", "medium", "high", "critical"] = Form(
@@ -137,6 +138,7 @@ async def monitor_analyze(
             enable_jev=enable_jev,
             strict_jev=strict_jev,
             jev_presets=presets_list,
+            enable_text_correction=enable_text_correction,
             enable_llm_review=enable_llm_review,
             scene=scene,
             alert_threshold=alert_threshold,

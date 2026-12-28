@@ -200,6 +200,7 @@ class OfflineMonitorAnalyzer:
         enable_jev: bool = True,
         strict_jev: bool = False,
         jev_presets: Optional[list[str]] = None,
+        enable_text_correction: bool = False,
         enable_llm_review: bool = False,
         alert_threshold: str = "medium",
         webhook_url: Optional[str] = None,
@@ -228,6 +229,13 @@ class OfflineMonitorAnalyzer:
             effective_audio = retained_wav or (audio_path if audio_path and os.path.isfile(audio_path) else None)
             transcript = str(asr_payload.get("text") or "")
             segments = list(asr_payload.get("segments") or [])
+            text_correction_count = 0
+            if enable_text_correction and (segments or transcript.strip()):
+                from app.services.asr.text_corrector import correct_transcript_segments
+
+                segments, transcript, text_correction_count, _ = await correct_transcript_segments(
+                    segments, full_text=transcript, scene=scene
+                )
             if effective_audio:
                 samples, sr = await asyncio.to_thread(load_audio_mono_16k, effective_audio)
                 duration_sec = float(samples.size) / float(sr) if sr > 0 else 0.0
@@ -299,6 +307,7 @@ class OfflineMonitorAnalyzer:
                 "categories": assessment["categories"], "summary": assessment["summary"],
                 "reasons": assessment["reasons"], "recommended_action": assessment["recommended_action"],
                 "duration_sec": round(duration_sec, 3), "transcript": transcript, "segments": segments,
+                "text_correction_count": text_correction_count,
                 "keyword_hits": keyword_hits, "acoustic_features": acoustic_features,
                 "jev_results": jev_results, "jev_windows": jev_windows, "jev_degraded": jev_degraded,
                 "llm_review": llm_review, "alert": alert_dict,
