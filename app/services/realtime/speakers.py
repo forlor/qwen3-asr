@@ -28,8 +28,9 @@ class SpeakerStream:
     diarization failed; a Nemotron failure never ends the transcription.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_speakers: int | None = None) -> None:
         self.model = self.processor = None
+        self.max_speakers = max_speakers
         try:
             self.model, self.processor = get_speaker_diarizer().streaming_parts()
         except Exception:
@@ -146,18 +147,48 @@ class SpeakerStream:
     def _label(self, start: int, end: int) -> str | None:
         if self.model is None:
             return None
+        # Exclude trailing VAD silence tail (<= 300ms) so quiet pause frames don't dilute votes.
+        eff_end = (
+            end - min(int(0.30 * SAMPLE_RATE), (end - start) // 3)
+            if (end - start) > int(0.64 * SAMPLE_RATE)
+            else end
+        )
         rel_start = max(0, start // FRAME_SAMPLES - self._activity_start_frame)
-        rel_end = max(rel_start, end // FRAME_SAMPLES - self._activity_start_frame)
+        rel_end = max(rel_start, eff_end // FRAME_SAMPLES - self._activity_start_frame)
         win = self._activity[rel_start:rel_end]
         if len(win) == 0:
             return None
+
+        allowed = (
+            sorted(self.labels.keys())
+            if (self.max_speakers is not None and len(self.labels) >= self.max_speakers)
+            else list(range(win.shape[1]))
+        )
         confident = (win >= 0.5).sum(axis=0)
-        if confident.any() and int(confident.max()) >= max(1, int(len(win) * 0.05)):
-            column = int(confident.argmax())
-            return self.labels.setdefault(column, f"说话人{len(self.labels) + 1}")
-        # Soft-speaker recovery: ASR already confirmed speech in [start, end], so recover
-        # a distinct quiet/far-field speaker even when sigmoid stayed in [0.20, 0.50).
+        best_col = max(allowed, key=lambda c: int(confident[c]))
+        if int(confident[best_col]) >= max(1, int(len(win) * 0.05)):
+            # Guard against minting phantom 说话人3+ from a few spurious cross-talk frames.
+            if best_col not in self.labels and len(self.labels) >= 2:
+                if int(confident[best_col]) < max(8, int(len(win) * 0.15)):
+                    win_mean = win.astype(np.float32).mean(axis=0)
+                    est_col = max(self.labels.keys(), key=lambda c: float(win_mean[c]))
+                    if float(win_mean[est_col]) >= 0.15:
+                        return self.labels[est_col]
+            return self.labels.setdefault(best_col, f"说话人{len(self.labels) + 1}")
+
+        # Soft-speaker recovery [0.20, 0.50): assign to already-established speakers only when known,
+        # never minting a phantom new speaker from low confidence.
         win_f32 = win.astype(np.float32)
+        if self.labels:
+            est_cols = sorted(self.labels.keys())
+            sub = win_f32[:, est_cols]
+            valid_soft = sub.max(axis=1) >= 0.20
+            min_soft_frames = max(1, min(3, len(win)), int(len(win) * 0.10))
+            if int(valid_soft.sum()) < min_soft_frames:
+                return None
+            pick = est_cols[int(sub[valid_soft].sum(axis=0).argmax())]
+            return self.labels[pick]
+
         top1 = win_f32.max(axis=1)
         top2 = np.partition(win_f32, -2, axis=1)[:, -2]
         valid = (top1 >= 0.20) & ((top1 - top2) >= 0.08)

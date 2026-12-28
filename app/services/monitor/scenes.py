@@ -19,6 +19,8 @@ class SceneProfile:
     conflict_weight_scale: float = 1.0
     whisper_weight_scale: float = 1.0
     abnormal_weight_scale: float = 1.0
+    asr_hotwords: str = ""
+    max_speakers: Optional[int] = None
 
 
 _SCENE_PROFILES: dict[str, SceneProfile] = {
@@ -41,6 +43,8 @@ _SCENE_PROFILES: dict[str, SceneProfile] = {
         conflict_weight_scale=0.85,
         whisper_weight_scale=0.80,
         abnormal_weight_scale=1.0,
+        asr_hotwords="减刑, 假释, 暂予监外执行, 保外就医, 计分考核, 考核分, 监区, 监舍, 管教, 警官, 表扬, 立功",
+        max_speakers=2,
     ),
     "dorm": SceneProfile(
         name="dorm",
@@ -53,6 +57,7 @@ _SCENE_PROFILES: dict[str, SceneProfile] = {
         conflict_weight_scale=1.05,
         whisper_weight_scale=1.15,
         abnormal_weight_scale=1.15,
+        asr_hotwords="监舍, 监区, 管教, 警官, 考核分",
     ),
     "family_call": SceneProfile(
         name="family_call",
@@ -66,6 +71,8 @@ _SCENE_PROFILES: dict[str, SceneProfile] = {
         conflict_weight_scale=0.95,
         whisper_weight_scale=1.10,
         abnormal_weight_scale=0.80,
+        asr_hotwords="",
+        max_speakers=2,
     ),
 }
 

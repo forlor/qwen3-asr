@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import deque
+import re
 from typing import Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -96,19 +97,42 @@ class StreamConfig(BaseModel):
         return self
 
     def upstream_payload(self) -> dict[str, str]:
-        """Strip gateway-only fields and merge hotwords + global defaults for R2T2."""
+        """Strip gateway-only fields and merge non-duplicate scene/default hotwords for R2T2."""
         hw = self._normalized_hotwords()
+        scene_hw = ""
+        if self.monitor and self.monitor.enabled and not hw:
+            from app.services.monitor.scenes import get_scene_profile
+
+            scene_hw = get_scene_profile(self.monitor.scene).asr_hotwords
         default_hw = (settings.ASR_DEFAULT_HOTWORDS or "").strip()
-        if not hw and not default_hw:
-            return {"context": self.context}
         parts = [p for p in (self.context.strip(), hw) if p]
         merged = "\n".join(parts)
-        if default_hw and default_hw not in merged:
-            sep = "\n" if merged else ""
-            budget = MAX_CONTEXT_CHARACTERS - len(merged) - len(sep)
-            if budget > 0:
-                merged = f"{merged}{sep}{default_hw[:budget]}"
-        return {"context": merged}
+        for src in (scene_hw, default_hw):
+            extra = filter_extra_hotwords(src, merged)
+            if extra:
+                sep = "\n" if merged else ""
+                budget = MAX_CONTEXT_CHARACTERS - len(merged) - len(sep)
+                if budget > 0:
+                    merged = f"{merged}{sep}{extra[:budget]}"
+        return {"context": merged if (hw or scene_hw or default_hw) else self.context}
+
+
+def filter_extra_hotwords(extra_src: str, existing_text: str) -> str:
+    """Return hotwords from extra_src not already present in existing_text, preserving format."""
+    if not extra_src or not extra_src.strip():
+        return ""
+    existing_tokens = {
+        tok.strip() for tok in re.split(r"[,，、\r\n]+", existing_text) if tok.strip()
+    }
+    terms = [tok.strip() for tok in re.split(r"[,，\r\n]+", extra_src) if tok.strip()]
+    if not any(t in existing_tokens for t in terms):
+        return extra_src.strip()
+    kept = []
+    for t in terms:
+        if t not in existing_tokens:
+            existing_tokens.add(t)
+            kept.append(t)
+    return ", ".join(kept)
 
 
 class StreamError(Exception):

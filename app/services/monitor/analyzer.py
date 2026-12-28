@@ -38,7 +38,7 @@ class OfflineMonitorAnalyzer:
         self._alerts = alerts
 
     async def _run_asr_and_retain_wav(
-        self, audio_path: str, *, language: str, enable_diarization: bool
+        self, audio_path: str, *, language: str, enable_diarization: bool, scene: str = "general"
     ) -> tuple[dict[str, Any], Optional[str]]:
         from app.api.v1.common import build_asr_context
         from app.api.v1.openai_compatible import ResponseFormat, build_transcription_payload
@@ -48,7 +48,7 @@ class OfflineMonitorAnalyzer:
         )
 
         retained_wav = generate_temp_audio_path(prefix="mon_norm", suffix=".wav")
-        lang_hint, _ = build_asr_context(language, None, None)
+        lang_hint, _ = build_asr_context(language, None, None, scene=scene)
         inference_task = await get_offline_transcription_service().start_transcription(
             audio_data=None,
             uploaded_path=audio_path,
@@ -222,7 +222,7 @@ class OfflineMonitorAnalyzer:
                 if not audio_path or not os.path.isfile(audio_path):
                     raise InvalidParameterException("audio_path must exist when asr_payload is not provided")
                 asr_payload, retained_wav = await self._run_asr_and_retain_wav(
-                    audio_path, language=language, enable_diarization=enable_diarization
+                    audio_path, language=language, enable_diarization=enable_diarization, scene=scene
                 )
 
             effective_audio = retained_wav or (audio_path if audio_path and os.path.isfile(audio_path) else None)

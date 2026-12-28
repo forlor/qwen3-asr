@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 
 from app.core.config import settings
 from app.core.exceptions import create_error_response
-from app.services.realtime.protocol import MAX_CONTEXT_CHARACTERS
+from app.services.realtime.protocol import MAX_CONTEXT_CHARACTERS, filter_extra_hotwords
 
 
 def auth_error_response() -> JSONResponse:
@@ -36,9 +36,13 @@ def invalid_param_response(message: str) -> JSONResponse:
 
 
 def build_asr_context(
-    language: Optional[str], prompt: Optional[str], hotwords: Optional[str]
+    language: Optional[str],
+    prompt: Optional[str],
+    hotwords: Optional[str],
+    *,
+    scene: Optional[str] = None,
 ) -> tuple[str, Optional[JSONResponse]]:
-    """Build combined ASR context string and validate MAX_CONTEXT_CHARACTERS."""
+    """Build combined ASR context string, validate user budget, and append non-duplicate defaults."""
     language_hint = (
         f"Languages: {language.strip()}"
         if language and language.strip() and language.strip().lower() != "auto"
@@ -53,12 +57,19 @@ def build_asr_context(
         return "", invalid_param_response(
             f"Combined prompt and hotwords exceed {MAX_CONTEXT_CHARACTERS} characters"
         )
-    default_hw = (settings.ASR_DEFAULT_HOTWORDS or "").strip()
-    if default_hw and default_hw not in context:
-        sep = "\n" if context else ""
-        budget = MAX_CONTEXT_CHARACTERS - len(context) - len(sep)
-        if budget > 0:
-            context = f"{context}{sep}{default_hw[:budget]}"
+    extra_sources = []
+    if scene and not (hotwords and hotwords.strip()):
+        from app.services.monitor.scenes import get_scene_profile
+
+        extra_sources.append(get_scene_profile(scene).asr_hotwords)
+    extra_sources.append((settings.ASR_DEFAULT_HOTWORDS or "").strip())
+    for src in extra_sources:
+        extra = filter_extra_hotwords(src, context)
+        if extra:
+            sep = "\n" if context else ""
+            budget = MAX_CONTEXT_CHARACTERS - len(context) - len(sep)
+            if budget > 0:
+                context = f"{context}{sep}{extra[:budget]}"
     return context, None
 
 

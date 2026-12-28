@@ -126,8 +126,8 @@
             <input id="cfgApiKey" type="password" autocomplete="off" placeholder="未开启鉴权留空">
           </label>
         </div>
-        <label class="field hotwords-field">ASR 行业热词（逗号分隔，实时纠偏“减刑/假释/监舍”等专有词）
-          <input id="cfgHotwords" type="text" value="减刑, 假释, 暂予监外执行, 保外就医, 余刑, 刑期, 计分考核, 考核分, 表扬, 立功, 严管, 禁闭, 监舍, 监区, 分监区, 管教, 队长, 警官, 驻监检察室, 认罪悔罪, 财产性判项, 罚金, 退赃退赔, 亲情电话, 会见, 串供, 翻供, 牢头狱霸">
+        <label class="field hotwords-field">ASR 专用热词（逗号分隔，仅填人名/罕见专有词；留空按监控场景自动适配）
+          <input id="cfgHotwords" type="text" value="" placeholder="留空按场景自动适配（亲情通话不注入监规词，避免误偏日常对话）">
         </label>
       </details>
 

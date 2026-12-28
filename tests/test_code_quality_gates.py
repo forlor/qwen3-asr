@@ -1181,3 +1181,99 @@ def test_cross_module_bugfix_regressions():
     demo_js = Path("app/static/monitor_demo.js").read_text(encoding="utf-8")
     assert "waitAudioMetadata" in streamer_js and "requestStop()" in streamer_js
     assert "stopTimer" in demo_js and "streamer?.requestStop" in demo_js
+
+
+def test_hotword_echo_guard_scene_context_and_speaker_stability():
+    """Verify prompt-echo guard, clean scene hotwords, non-distorting AGC, and max_speakers cap."""
+    from unittest.mock import AsyncMock
+    import torch
+    from app.services.realtime.engine import (
+        Model,
+        Session,
+        _extract_context_terms,
+        _is_context_prompt_echo,
+    )
+    from app.services.realtime.protocol import StreamConfig
+    from app.services.realtime.speakers import SpeakerStream
+    from app.services.realtime.vad import RMSVADBackend
+    from app.utils.diarization_audio import (
+        level_audio_for_diarization,
+        supplement_soft_speaker_segments,
+    )
+
+    # 1) Prompt-echo detection catches verbatim hotword hallucination while allowing real speech
+    leaked_hw = "减刑,假释,暂予监外执行,保外就医,余刑,刑期,原判,有期徒刑,无期徒刑,死缓,计分考核,自伤自残"
+    terms = _extract_context_terms(f"Languages: zh\n{leaked_hw}")
+    assert _is_context_prompt_echo(leaked_hw, f"Languages: zh\n{leaked_hw}", terms) is True
+    assert _is_context_prompt_echo("我想申请减刑和假释，请警官帮我看下考核分", leaked_hw, terms) is False
+
+    # 2) Scene-aware hotwords + deduplication: family_call injects zero prison terms; interview omits risk words
+    cfg_fam = StreamConfig.model_validate({"context": "Languages: zh", "monitor": {"enabled": True, "scene": "family_call"}})
+    fam_ctx = cfg_fam.upstream_payload()["context"]
+    assert "减刑" not in fam_ctx and "自伤自残" not in fam_ctx
+
+    cfg_int = StreamConfig.model_validate({"context": "Languages: zh", "monitor": {"enabled": True, "scene": "interview"}})
+    int_ctx = cfg_int.upstream_payload()["context"]
+    assert "减刑" in int_ctx and "自伤自残" not in int_ctx and "串供" not in int_ctx
+
+    with patch.object(settings, "ASR_DEFAULT_HOTWORDS", "减刑,假释,监舍"):
+        dedup_ctx = StreamConfig.model_validate({"hotwords": "减刑, 假释"}).upstream_payload()["context"]
+        assert dedup_ctx.count("减刑") == 1 and "监舍" in dedup_ctx
+
+    # 3) Model.push suppresses prompt echo and tracks speech_start_samples accurately
+    m = Model.__new__(Model)
+    m.tokenizer = SimpleNamespace(encode=lambda s, **_: list(s), decode=lambda ids: "".join(ids))
+    m.sampling = {n: n for n in range(4, 129)}
+    echo_outputs = iter([f"language Chinese<asr_text>{leaked_hw}|", f"{leaked_hw}|"])
+
+    async def echo_gen(*args, **kwargs):
+        yield SimpleNamespace(outputs=[SimpleNamespace(text=next(echo_outputs), finish_reason="stop")])
+
+    m.engine = SimpleNamespace(generate=echo_gen, abort=AsyncMock())
+    sess = Session("prompt", vad=RMSVADBackend(rms_threshold=0.05, min_silence_ms=320), raw_context=leaked_hw)
+    assert asyncio.run(m.push(sess, np.zeros(5120, dtype=np.float32))) == ""
+    assert asyncio.run(m.push(sess, np.full(5120, 0.2, dtype=np.float32))) == ""
+    assert sess.text == ""
+    assert sess.speech_start_samples is not None and sess.speech_start_samples > 0
+
+    # 4) AGC preserves already-audible -17dB speech without tanh saturation
+    sr = 16000
+    t = np.linspace(0.0, 1.0, sr, endpoint=False)
+    audible = (np.sin(2.0 * np.pi * 350.0 * t) * 0.20).astype(np.float32)
+    leveled_audible = level_audio_for_diarization(audible, sr)
+    assert float(np.sqrt(np.mean(leveled_audible ** 2))) == pytest.approx(float(np.sqrt(np.mean(audible ** 2))), rel=0.02)
+
+    # 5) Soft recovery & max_speakers=2 block phantom 说话人3
+    probs = np.full((120, 8), 0.02, dtype=np.float32)
+    probs[10:40, 0] = 0.85
+    probs[50:80, 1] = 0.85
+    probs[85:115, 2] = 0.35
+    segs = supplement_soft_speaker_segments(
+        [{"Start": 0.1, "End": 0.4, "Speaker": 0}, {"Start": 0.5, "End": 0.8, "Speaker": 1}],
+        probs,
+        frame_seconds=0.01,
+        duration=1.2,
+    )
+    assert all(int(s["Speaker"]) in {0, 1} for s in segs)
+
+    class _FakeDiar:
+        def streaming_parts(self):
+            return SimpleNamespace(device="cpu", dtype=torch.float32), None
+
+    with patch("app.services.realtime.speakers.get_speaker_diarizer", return_value=_FakeDiar()):
+        ss = SpeakerStream(max_speakers=2)
+    ss.model = object()
+    act = np.full((300, 8), 0.02, dtype=np.float16)
+    act[0:80, 0] = 0.90
+    act[80:160, 1] = 0.90
+    act[160:240, 2] = 0.80  # transient 3rd speaker column
+    act[160:240, 0] = 0.30
+    ss._activity = act
+    assert ss._label(0, 12800) == "说话人1"
+    assert ss._label(12800, 25600) == "说话人2"
+    assert ss._label(25600, 38400) in {"说话人1", "说话人2"}
+
+    # 6) .env hygiene check
+    env_text = Path(".env").read_text(encoding="utf-8")
+    assert "REALTIME_VAD_MIN_SILENCE_MS=500" in env_text
+    assert "自伤自残" not in env_text and "串供" not in env_text

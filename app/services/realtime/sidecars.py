@@ -124,7 +124,15 @@ class RealtimeSidecarRunner:
             config, has_translator=self.translator is not None
         )
         self.monitor_bridge = _build_monitor(config)
-        self.speakers = speaker_cls()
+        max_spk = None
+        if config.monitor and config.monitor.enabled:
+            from app.services.monitor.scenes import get_scene_profile
+
+            max_spk = get_scene_profile(config.monitor.scene).max_speakers
+        try:
+            self.speakers = speaker_cls(max_speakers=max_spk) if max_spk is not None else speaker_cls()
+        except TypeError:
+            self.speakers = speaker_cls()
 
         self._speaker_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=64)
         self._speaker_done = asyncio.Event()
@@ -212,7 +220,13 @@ class RealtimeSidecarRunner:
         self._spoken = self._spoken or bool(delta.strip())
         if event.get("utterance_end"):
             if self._spoken:
-                self.speakers.utterance(utt_idx, self._start_ms, event["audio_ms"])
+                speech_start = event.get("speech_start_ms")
+                utt_start_ms = (
+                    max(self._start_ms, int(speech_start))
+                    if (speech_start is not None and int(speech_start) < int(event["audio_ms"]))
+                    else self._start_ms
+                )
+                self.speakers.utterance(utt_idx, utt_start_ms, event["audio_ms"])
             if self.tts_bridge is not None and not self.tts_feed_from_translation:
                 utt_text = self._asr_buffers.pop(utt_idx, "").strip()
                 if utt_text:

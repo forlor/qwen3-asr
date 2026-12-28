@@ -248,6 +248,7 @@ def create_app(model_factory=Model, *, max_sessions=None):
                     language = getattr(session, "language", None) or getattr(
                         session, "last_language", None
                     )
+                    utterance_end = final or session.utterance != utterance
                     event = {
                         "delta": delta,
                         "audio_ms": round(session.samples * 1000 / SAMPLE_RATE),
@@ -258,8 +259,16 @@ def create_app(model_factory=Model, *, max_sessions=None):
                         # This delta belongs to `utterance`; a pause or the end
                         # closes it at `audio_ms`.
                         "utterance": utterance,
-                        "utterance_end": final or session.utterance != utterance,
+                        "utterance_end": utterance_end,
                     }
+                    if utterance_end:
+                        start_s = (
+                            getattr(session, "last_speech_start_samples", None)
+                            if session.utterance != utterance
+                            else getattr(session, "speech_start_samples", None)
+                        )
+                        if isinstance(start_s, int):
+                            event["speech_start_ms"] = round(start_s * 1000 / SAMPLE_RATE)
                     if language is not None:
                         event["language"] = language
                     if final:

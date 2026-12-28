@@ -45,6 +45,41 @@ _LANGUAGE_MAP = {
 }
 
 
+def _extract_context_terms(context: str) -> tuple[str, ...]:
+    seen: set[str] = set()
+    terms: list[str] = []
+    for line in (context or "").splitlines():
+        s = line.strip()
+        if not s or s.lower().startswith("languages:"):
+            continue
+        for tok in re.split(r"[,，、;；]+", s):
+            term = tok.strip()
+            if len(term) >= 2 and term not in seen:
+                seen.add(term)
+                terms.append(term)
+    return tuple(terms)
+
+
+def _is_context_prompt_echo(
+    candidate: str, raw_context: str, context_terms: tuple[str, ...]
+) -> bool:
+    """Detect when R2T2 hallucinates the injected hotword list verbatim (e.g. on silence/noise)."""
+    text = (candidate or "").strip()
+    if not text or not context_terms:
+        return False
+    cand_nospace = re.sub(r"\s+", "", text)
+    ctx_nospace = re.sub(r"\s+", "", raw_context or "")
+    if len(cand_nospace) >= 12 and (text.count(",") + text.count("，") >= 2) and cand_nospace in ctx_nospace:
+        return True
+    matched = [t for t in context_terms if t in cand_nospace]
+    if len(matched) >= 4:
+        clean_len = max(1, len(re.sub(r"[\s,，、。！？;；:：]+", "", text)))
+        covered = sum(len(t) for t in matched)
+        if (covered / clean_len) >= 0.60:
+            return True
+    return False
+
+
 def parse_header_language(header: str) -> str | None:
     """Extract normalized ISO-style language code from R2T2 metadata header."""
     if not header:
@@ -67,6 +102,7 @@ class Session:
         prompt: str,
         chunk_samples: int = CHUNK_SAMPLES,
         vad: SpeechBoundaryDetector | None = None,
+        raw_context: str = "",
     ) -> None:
         self.chunk_samples = chunk_samples
         self.base_budget = max(4, math.ceil(4 * chunk_samples / CHUNK_SAMPLES))
@@ -75,6 +111,8 @@ class Session:
         self.next_decode = 2 * chunk_samples
         self.id = uuid.uuid4().hex
         self.prompt = prompt
+        self.raw_context = raw_context
+        self.context_terms = _extract_context_terms(raw_context)
         self.audio = np.empty(WINDOW_SAMPLES + 2 * chunk_samples, dtype=np.float32)
         self.size = 0
         self.offset = 0
@@ -89,6 +127,8 @@ class Session:
         self.steps = 0
         self.quiet_samples = 0
         self.has_speech = False
+        self.speech_start_samples: int | None = None
+        self.last_speech_start_samples: int | None = None
         self.vad = vad if vad is not None else create_vad_detector()
         self.utterance = 0  # Pause-bounded; the gateway labels each one's speaker.
 
@@ -99,6 +139,8 @@ class Session:
 
     def reset_window(self) -> None:
         """End an utterance without ending the connection or losing its text."""
+        self.last_speech_start_samples = self.speech_start_samples
+        self.speech_start_samples = None
         self.size = 0
         self.offset = self.samples
         self.parts.clear()
@@ -223,7 +265,11 @@ class Model:
 
     def new_session(self, config: StreamConfig) -> Session:
         # No forced language. The model detects Chinese, English, or mixed speech.
-        return Session(self._prompt(config.context), self.chunk_samples)
+        return Session(
+            self._prompt(config.context),
+            self.chunk_samples,
+            raw_context=config.context,
+        )
 
     async def transcribe(self, audio: np.ndarray, context: str) -> str:
         """Commit a full segment, then resolve its pending tail with end lookahead."""
@@ -261,7 +307,10 @@ class Model:
                     await self.engine.abort(request_id)
             if not prefix.split(TAG, 1)[1].strip():
                 return ""
-        return prefix.split(TAG, 1)[1].strip()
+        text_out = prefix.split(TAG, 1)[1].strip()
+        if _is_context_prompt_echo(text_out, context, _extract_context_terms(context)):
+            return ""
+        return text_out
 
     async def push(
         self, session: Session, audio: np.ndarray, *, final: bool = False
@@ -272,6 +321,10 @@ class Model:
             # Soft utterance boundary driven by configured neural VAD (or RMS fallback).
             vad_step = session.vad.feed(audio)
             session.has_speech = vad_step.has_speech
+            if vad_step.speech_started and session.speech_start_samples is None:
+                session.speech_start_samples = max(
+                    session.offset, session.samples - len(audio) - 1600
+                )
             session.quiet_samples = int(vad_step.silence_ms * SAMPLE_RATE / 1000)
             should_end_utterance = vad_step.should_end_utterance
         if not session.size:
@@ -338,6 +391,10 @@ class Model:
             candidate = candidate.replace("\ufffd", "")
             if result.outputs[0].finish_reason == "length":
                 raise RuntimeError("R2T2 final decoding exceeded its token budget")
+        raw_ctx = getattr(session, "raw_context", "")
+        ctx_terms = getattr(session, "context_terms", ())
+        if ctx_terms and _is_context_prompt_echo(candidate, raw_ctx, ctx_terms):
+            candidate = prefix
         delta = session.commit(candidate, prefix)
         session.budget = (
             session.base_budget

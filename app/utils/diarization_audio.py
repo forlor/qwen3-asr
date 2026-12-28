@@ -9,11 +9,12 @@ def level_audio_for_diarization(
     audio: np.ndarray,
     sample_rate: int = 16000,
     *,
-    target_rms: float = 0.12,
-    max_gain: float = 5.0,
+    target_rms: float = 0.09,
+    max_gain: float = 4.0,
     min_speech_rms: float = 0.0035,
+    max_boost_rms: float = 0.055,
 ) -> np.ndarray:
-    """Boost quiet/far-field speech smoothly toward target_rms while preserving signs & silence."""
+    """Boost only genuinely quiet speech frames toward target_rms without distorting normal speech."""
     arr = np.asarray(audio, dtype=np.float32)
     if arr.size == 0 or sample_rate <= 0:
         return arr
@@ -31,6 +32,7 @@ def level_audio_for_diarization(
         frames = padded.reshape(num_frames, frame_len)
 
     frame_rms = np.sqrt(np.mean(frames * frames, axis=1))
+    frame_peak = np.max(np.abs(frames), axis=1)
     p15 = float(np.percentile(frame_rms, 15))
     p90 = float(np.percentile(frame_rms, 90))
     if p90 > p15 * 1.35:
@@ -38,11 +40,10 @@ def level_audio_for_diarization(
     else:
         speech_gate = min_speech_rms
 
-    raw_gains = np.where(
-        frame_rms >= speech_gate,
-        np.clip(target_rms / np.maximum(frame_rms, 1e-4), 1.0, max_gain),
-        1.0,
-    ).astype(np.float32)
+    quiet_speech = (frame_rms >= speech_gate) & (frame_rms < max_boost_rms)
+    peak_safe_cap = np.maximum(1.0, 0.78 / np.maximum(frame_peak, 1e-4))
+    desired_gain = np.clip(target_rms / np.maximum(frame_rms, 1e-4), 1.0, max_gain)
+    raw_gains = np.where(quiet_speech, np.minimum(desired_gain, peak_safe_cap), 1.0).astype(np.float32)
 
     if num_frames >= 3:
         kernel = np.array([0.25, 0.5, 0.25], dtype=np.float32)
@@ -89,6 +90,11 @@ def supplement_soft_speaker_segments(
     top1_p = probabilities[np.arange(total_frames), top1_col]
     top2_p = np.partition(probabilities, -2, axis=1)[:, -2]
     valid = (~covered) & (top1_p >= min_prob) & ((top1_p - top2_p) >= min_margin)
+    # Only recover established speakers once at least one speaker has crossed 0.50,
+    # preventing weak background noise from minting a phantom 说话人3.
+    established = {int(seg["Speaker"]) for seg in raw_segments}
+    if established:
+        valid &= np.isin(top1_col, list(established))
     if not np.any(valid):
         return list(raw_segments)
 
