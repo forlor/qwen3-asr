@@ -78,7 +78,7 @@ def test_ast_no_god_classes_or_god_functions():
 
 def test_monitor_async_functions_do_not_call_sync_disk_or_sqlite_writes():
     """Prevent accidental event-loop blocking in app/services/monitor async coroutines."""
-    forbidden_calls = {"_write_pcm16_wav", "create_alert", "_persist_sync"}
+    forbidden_calls = {"_write_pcm16_wav", "create_alert", "_persist_sync", "extract_acoustic_features"}
     violations: list[str] = []
     for path in sorted(Path("app/services/monitor").glob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -1050,3 +1050,134 @@ def test_session_adaptive_baseline_and_per_dimension_physical_calibration():
     )
     assert res_no_blow["tamper_masking"]["fast_path"] is False
     assert res_no_blow["tamper_masking"]["calibrated_yes_prob"] < 0.52
+
+
+def test_cross_module_bugfix_regressions():
+    """Cross-module regression gates for aggregation, async scene propagation, fusion protection, LLM whitelist, and frontend FSM."""
+    from app.services.monitor.fusion import evaluate_risk
+    from app.services.monitor.llm_review import _apply_llm_review
+    from app.services.monitor.seed_keywords import DEFAULT_SEED_KEYWORDS
+    from app.services.monitor.smoothing import RealtimeAcousticSmoother
+    from app.services.monitor.windows import aggregate_jev_windows
+
+    # 1) Multi-window aggregation keeps acoustic_scene risk above high-confidence normal_speech
+    agg = aggregate_jev_windows(
+        [
+            {
+                "results": {
+                    "acoustic_scene": {"task": "choice", "label": "normal_speech", "confidence": 0.99},
+                    "emotion_state": {"task": "choice", "label": "calm", "confidence": 0.99},
+                }
+            },
+            {
+                "results": {
+                    "acoustic_scene": {"task": "choice", "label": "shouting_conflict", "confidence": 0.78},
+                    "emotion_state": {"task": "choice", "label": "angry", "confidence": 0.75},
+                }
+            },
+            {
+                "results": {
+                    "acoustic_scene": {"task": "choice", "label": "crying_distress", "confidence": 0.72},
+                }
+            },
+        ]
+    )
+    assert agg["acoustic_scene"]["label"] == "crying_distress"
+    assert agg["emotion_state"]["label"] == "angry"
+
+    # 2) Async job runner forwards monitor_scene to run_post_asr_pipeline
+    mgr_src = Path("app/services/jobs/manager.py").read_text(encoding="utf-8")
+    assert 'monitor_scene=str(pipeline_cfg.get("monitor_scene")' in mgr_src
+
+    # 3) Chained smoother -> fusion: physically verified impact / mic_blow / whisper_drop survive normal_speech
+    sm = RealtimeAcousticSmoother()
+    for _ in range(3):
+        sm.apply(
+            {"whisper_covert": {"id": "whisper_covert", "task": "noul", "label": "yes", "yes_prob": 0.1}},
+            acoustic={"rms_db": -20.0, "peak_db": -6.0, "silence_ratio": 0.1},
+            has_keywords=False,
+        )
+
+    ac_impact = {"rms_db": -22.0, "peak_db": -1.5, "transient_impact_detected": True}
+    jev_impact = sm.apply(
+        {
+            "acoustic_scene": {"id": "acoustic_scene", "task": "choice", "label": "normal_speech", "confidence": 0.72},
+            "abnormal_sound": {"id": "abnormal_sound", "task": "noul", "label": "yes", "yes_prob": 0.85},
+        },
+        acoustic=ac_impact,
+        has_keywords=False,
+    )
+    r_impact = evaluate_risk(keyword_hits=[], jev_results=jev_impact, acoustic_features=ac_impact)
+    assert r_impact["risk_level"] in {"medium", "high", "critical"}, r_impact
+
+    ac_blow = {"rms_db": -21.0, "peak_db": -5.0, "mic_blow_detected": True, "lf_rumble_ratio": 0.55}
+    jev_blow = sm.apply(
+        {
+            "acoustic_scene": {"id": "acoustic_scene", "task": "choice", "label": "normal_speech", "confidence": 0.72},
+            "tamper_masking": {"id": "tamper_masking", "task": "noul", "label": "yes", "yes_prob": 0.82},
+        },
+        acoustic=ac_blow,
+        has_keywords=False,
+    )
+    r_blow = evaluate_risk(keyword_hits=[], jev_results=jev_blow, acoustic_features=ac_blow)
+    assert r_blow["risk_level"] in {"medium", "high", "critical"}, r_blow
+
+    ac_whisp = {"rms_db": -29.0, "peak_db": -15.0, "silence_ratio": 0.2, "low_clarity_audio": False}
+    jev_whisp = sm.apply(
+        {
+            "acoustic_scene": {"id": "acoustic_scene", "task": "choice", "label": "normal_speech", "confidence": 0.72},
+            "whisper_covert": {"id": "whisper_covert", "task": "noul", "label": "yes", "yes_prob": 0.90},
+        },
+        acoustic=ac_whisp,
+        has_keywords=False,
+    )
+    r_whisp = evaluate_risk(keyword_hits=[], jev_results=jev_whisp, acoustic_features=ac_whisp)
+    assert r_whisp["risk_level"] in {"medium", "high", "critical"}, r_whisp
+
+    # 4) LLM guardrail includes all seed categories & strips unverified categories when blocked
+    from app.services.monitor.llm_review import _TEXTUAL_IMPLICIT_CATS
+
+    seed_cats = {k["category"] for k in DEFAULT_SEED_KEYWORDS}
+    assert seed_cats.issubset(_TEXTUAL_IMPLICIT_CATS)
+
+    base = {"risk_score": 10.0, "risk_level": "none", "categories": [], "reasons": []}
+    allowed_up, _ = _apply_llm_review(
+        base,
+        {
+            "confirmed": True,
+            "is_false_positive": False,
+            "adjusted_risk_level": "high",
+            "adjusted_risk_score": 72.0,
+            "implicit_categories": ["dorm_bullying"],
+            "rationale": "明确的监舍索要保护费欺凌语义",
+        },
+        snippet="把生活费全部交出来，不然今天夜里肯定收拾你",
+        keyword_hits=[],
+        acoustic_features={"low_clarity_audio": True},
+    )
+    assert allowed_up["risk_level"] == "high"
+    assert "dorm_bullying" in allowed_up["categories"]
+
+    blocked_up, blocked_meta = _apply_llm_review(
+        base,
+        {
+            "confirmed": True,
+            "is_false_positive": False,
+            "adjusted_risk_level": "high",
+            "adjusted_risk_score": 80.0,
+            "implicit_categories": ["conflict"],
+            "rationale": "无根据猜测",
+        },
+        snippet="今天天气还不错大家聊一会",
+        keyword_hits=[],
+        acoustic_features={"low_clarity_audio": True},
+    )
+    assert blocked_up["risk_level"] == "none"
+    assert blocked_up["categories"] == []
+    assert blocked_meta["implicit_categories"] == []
+
+    # 5) Frontend media metadata wait before seek + graceful stop in both file & mic modes
+    streamer_js = Path("app/static/monitor_audio_streamer.js").read_text(encoding="utf-8")
+    demo_js = Path("app/static/monitor_demo.js").read_text(encoding="utf-8")
+    assert "waitAudioMetadata" in streamer_js and "requestStop()" in streamer_js
+    assert "stopTimer" in demo_js and "streamer?.requestStop" in demo_js

@@ -483,6 +483,7 @@ class AsyncJobManager:
                     monitor_enable_llm_review=bool(
                         pipeline_cfg.get("monitor_enable_llm_review", False)
                     ),
+                    monitor_scene=str(pipeline_cfg.get("monitor_scene") or "general"),
                     monitor_alert_threshold=str(
                         pipeline_cfg.get("monitor_alert_threshold") or "medium"
                     ),

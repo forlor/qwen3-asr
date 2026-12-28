@@ -111,6 +111,24 @@ def _is_loud_or_surge(
     )
 
 
+def _compute_base_trust(
+    jev: dict[str, Any],
+    low_clarity: bool,
+    *,
+    has_keywords: bool,
+    is_loud: bool,
+) -> float:
+    """Damp uncorroborated Jev drift on low-SNR/narrowband or normal_speech clips."""
+    trust = 0.42 if (low_clarity and not has_keywords and not is_loud) else 1.0
+    scene_entry = jev.get("acoustic_scene")
+    if isinstance(scene_entry, dict):
+        sc_label = str(scene_entry.get("label") or "").lower()
+        sc_conf = float(scene_entry.get("confidence") or 0.0)
+        if sc_label == "normal_speech" and sc_conf >= 0.55 and not has_keywords and not is_loud:
+            trust *= 0.50
+    return trust
+
+
 def _score_jev_signals(
     jev: dict[str, Any],
     acoustic: dict[str, Any],
@@ -126,16 +144,14 @@ def _score_jev_signals(
     peak_db = float(acoustic["peak_db"]) if acoustic.get("peak_db") is not None else None
     low_clarity = bool(acoustic.get("low_clarity_audio", False))
     is_loud = _is_loud_or_surge(acoustic, rms_db, peak_db)
-    # Damp uncorroborated Jev heads on low-SNR / 8kHz narrowband / near-far-field recordings
-    trust = 0.42 if (low_clarity and not has_keywords and not is_loud) else 1.0
+    trust = _compute_base_trust(jev, low_clarity, has_keywords=has_keywords, is_loud=is_loud)
 
-    # Competing multi-class choice head: if Jev itself says "normal_speech" (>=0.55), damp binary drift
-    scene_entry = jev.get("acoustic_scene")
-    if isinstance(scene_entry, dict):
-        sc_label = str(scene_entry.get("label") or "").lower()
-        sc_conf = float(scene_entry.get("confidence") or 0.0)
-        if sc_label == "normal_speech" and sc_conf >= 0.55 and not has_keywords and not is_loud:
-            trust *= 0.50
+    has_impact = bool(acoustic.get("transient_impact_detected", False))
+    has_blow = bool(acoustic.get("mic_blow_detected", False))
+    rel_delta = acoustic.get("relative_rms_delta_db")
+    has_whisper_drop = bool(
+        rel_delta is not None and float(rel_delta) <= -7.0 and rms_db is not None and rms_db <= -24.0
+    )
 
     emo_entry = jev.get("emotion_state")
     emo = str(emo_entry.get("label") or "").lower() if isinstance(emo_entry, dict) else ""
@@ -183,19 +199,25 @@ def _score_jev_signals(
 
     abnormal_p = _noul_prob(jev, "abnormal_sound")
     if abnormal_p >= 0.6:
-        w = (24.0 + 20.0 * (abnormal_p - 0.6) / 0.4) * trust * profile.abnormal_weight_scale
+        abn_trust = 1.0 if has_impact else trust
+        w = (24.0 + 20.0 * (abnormal_p - 0.6) / 0.4) * abn_trust * profile.abnormal_weight_scale
+        if has_impact and abnormal_p >= 0.75:
+            w += 6.0 * profile.abnormal_weight_scale
         score += w
         if w >= 15.0:
             _add_cat(categories, "abnormal_sound")
             reasons.append(f"Jev 声学研判检测到拍桌/撞击/异响（概率 {abnormal_p:.2f}）")
 
-    whisper_thresh = 0.90 if (low_clarity and not has_keywords) else 0.78
+    whisper_thresh = 0.78 if (has_whisper_drop or not (low_clarity and not has_keywords)) else 0.90
     if whisper_p >= whisper_thresh and not near_far_conflict:
+        wsp_trust = 1.0 if has_whisper_drop else trust
         w = (
             (20.0 + 15.0 * (whisper_p - whisper_thresh) / max(0.05, 1.0 - whisper_thresh))
-            * trust
+            * wsp_trust
             * profile.whisper_weight_scale
         )
+        if has_whisper_drop and whisper_p >= 0.85:
+            w += 8.0 * profile.whisper_weight_scale
         score += w
         if w >= 14.0:
             _add_cat(categories, "covert")
@@ -203,20 +225,37 @@ def _score_jev_signals(
 
     tamper_p = _noul_prob(jev, "tamper_masking")
     if tamper_p >= 0.6:
-        w = (24.0 + 18.0 * (tamper_p - 0.6) / 0.4) * trust
+        tmp_trust = 1.0 if has_blow else trust
+        w = (24.0 + 18.0 * (tamper_p - 0.6) / 0.4) * tmp_trust
+        if has_blow and tamper_p >= 0.75:
+            w += 6.0
         score += w
         if w >= 15.0:
             _add_cat(categories, "tamper")
             reasons.append(f"Jev 声学研判检测到吹麦/遮挡麦克风干扰（概率 {tamper_p:.2f}）")
 
+    score += _score_emotion_and_scores(jev, emo_entry, emo, emo_conf, trust, categories, reasons)
+    return score
+
+
+def _score_emotion_and_scores(
+    jev: dict[str, Any],
+    emo_entry: Any,
+    emo: str,
+    emo_conf: float,
+    trust: float,
+    categories: list[str],
+    reasons: list[str],
+) -> float:
+    extra = 0.0
     if isinstance(emo_entry, dict):
         if emo in {"angry", "fearful"} and emo_conf >= 0.55:
-            score += 18.0 * trust
+            extra += 18.0 * trust
             if trust >= 0.8 or emo_conf >= 0.8:
                 _add_cat(categories, "emotion")
                 reasons.append(f"Jev 情绪识别为高风险情绪 {emo}（置信度 {emo_conf:.2f}）")
         elif emo in {"sad", "anxious"} and emo_conf >= 0.65:
-            score += 10.0 * trust
+            extra += 10.0 * trust
             if trust >= 0.8:
                 _add_cat(categories, "emotion")
                 reasons.append(f"Jev 情绪识别为负面情绪 {emo}（置信度 {emo_conf:.2f}）")
@@ -225,7 +264,7 @@ def _score_jev_signals(
     if isinstance(quality_entry, dict) and quality_entry.get("score") is not None:
         q_score = float(quality_entry["score"])
         if q_score <= 2.0:
-            score += 18.0
+            extra += 18.0
             _add_cat(categories, "audio_quality")
             reasons.append(f"Jev 音质完整性评分过低（{q_score:.2f}/5），疑似录音异常或遮挡")
 
@@ -233,15 +272,14 @@ def _score_jev_signals(
     if isinstance(sev_entry, dict) and sev_entry.get("score") is not None:
         r_score = float(sev_entry["score"])
         if r_score >= 4.2:
-            score += 42.0
+            extra += 42.0
             _add_cat(categories, "jev_risk")
             reasons.append(f"Jev 综合安全风险评分极高（{r_score:.2f}/5）")
         elif r_score >= 3.4:
-            score += 24.0
+            extra += 24.0
             _add_cat(categories, "jev_risk")
             reasons.append(f"Jev 综合安全风险评分偏高（{r_score:.2f}/5）")
-
-    return score
+    return extra
 
 
 def evaluate_risk(

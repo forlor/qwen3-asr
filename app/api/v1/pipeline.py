@@ -404,10 +404,6 @@ async def create_pipeline_job(
     webhook_err = validate_webhook_url(webhook_url)
     if webhook_err is not None:
         return webhook_err
-    if enable_monitor:
-        mon_wh_err = validate_webhook_url(monitor_webhook_url)
-        if mon_wh_err is not None:
-            return mon_wh_err
 
     try:
         glossary_dict = _parse_glossary(translation_glossary)

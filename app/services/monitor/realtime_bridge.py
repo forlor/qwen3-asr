@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import deque
 import logging
 import time
@@ -324,7 +325,9 @@ class RealtimeMonitorBridge:
 
         hits = list(extra_hits) if extra_hits is not None else list(self._utterance_hits)
         excerpt = (transcript_excerpt or "").strip() or self.recent_transcript(start_sec, end_sec)
-        acoustic = extract_acoustic_features(pcm_bytes, self.sample_rate, text=excerpt)
+        acoustic = await asyncio.to_thread(
+            extract_acoustic_features, pcm_bytes, self.sample_rate, text=excerpt
+        )
 
         jev_results: dict[str, Any] = {}
         events: list[dict[str, Any]] = []

@@ -268,12 +268,18 @@ class RealtimeSidecarRunner:
                         await asyncio.wait_for(self._tts_queue.put((idx, cleaned)), 10)
             await asyncio.wait_for(self._tts_queue.put(None), 5)
             await asyncio.wait_for(self._tts_done.wait(), 60)
+        await asyncio.wait_for(self._speaker_done.wait(), 30)
+        trailing_speakers = self.speakers.ready()
         if self.monitor_bridge is not None:
             if self.monitor_bridge.has_unevaluated_tail():
-                fin_hits, excerpt, all_hits = self.monitor_bridge.finalize_utterance()
+                utt_idx = int(final_event.get("utterance", 0))
+                fin_hits, excerpt, all_hits = self.monitor_bridge.finalize_utterance(
+                    utterance_idx=utt_idx
+                )
+                self._notify_speakers_to_monitor(trailing_speakers)
                 if fin_hits:
                     await send_fn(
-                        {"type": "sensitive_hit", "utterance": int(final_event.get("utterance", 0)), "hits": fin_hits}
+                        {"type": "sensitive_hit", "utterance": utt_idx, "hits": fin_hits}
                     )
                 pcm_win, w_start, w_end = self.monitor_bridge.snapshot_audio_window(mark_evaluated=True)
                 if pcm_win or excerpt or all_hits:
@@ -290,11 +296,12 @@ class RealtimeSidecarRunner:
                         ),
                         5,
                     )
+            else:
+                self._notify_speakers_to_monitor(trailing_speakers)
             await asyncio.wait_for(self._monitor_queue.put(None), 5)
             with suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._monitor_done.wait(), 15)
-        await asyncio.wait_for(self._speaker_done.wait(), 30)
-        return self.speakers.ready()
+        return trailing_speakers + self.speakers.ready()
 
     async def _run_speakers(self, send_fn: SendFn) -> None:
         try:

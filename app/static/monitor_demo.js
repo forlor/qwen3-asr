@@ -38,6 +38,7 @@ let ws = null;
 let streamer = null;
 let running = false;
 let connectTimer = null;
+let stopTimer = null;
 
 function setPreparedFile(nextPrepared, name) {
   if (preparedFile?.revoke) preparedFile.revoke();
@@ -63,6 +64,8 @@ async function transcodeViaServer(fileOrBlob, name) {
 
 async function cleanupSession(statusMsg = null, isErr = false) {
   clearTimeout(connectTimer);
+  clearTimeout(stopTimer);
+  stopTimer = null;
   running = false;
   setConnDot(isErr ? 'err' : '');
   if (streamer) { await streamer.close(); streamer = null; }
@@ -281,9 +284,12 @@ $('btnStart').onclick = startSession;
 $('btnStop').onclick = async () => {
   if (!running) return;
   $('btnStop').disabled = true;
-  if (mode === 'mic' && streamer?.requestStop) {
+  if (streamer?.requestStop) {
     setStatus('正在补齐末尾文字与最终研判…');
     streamer.requestStop();
+    stopTimer = setTimeout(() => {
+      if (running) cleanupSession('已手动停止监测');
+    }, 5000);
   } else {
     if (ws?.readyState === WebSocket.OPEN) ws.send('end');
     await cleanupSession('已手动停止监测');

@@ -43,6 +43,24 @@ function probeAudioMetadata(blobUrl, timeoutMs = 15000) {
   });
 }
 
+function waitAudioMetadata(el, timeoutMs = 10000) {
+  if (el.readyState >= 1) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      el.removeEventListener('loadedmetadata', done);
+      el.removeEventListener('error', done);
+      resolve();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    el.addEventListener('loadedmetadata', done, { once: true });
+    el.addEventListener('error', done, { once: true });
+  });
+}
+
 function downsampleTo16k(floatArr, srcRate) {
   if (!srcRate || srcRate === TARGET_SR) return floatArr;
   const ratio = srcRate / TARGET_SR;
@@ -234,6 +252,7 @@ export class FileRealtimeStreamer {
     this.endTimer = null;
     this.rafId = null;
     this.aborted = false;
+    this.stoppedEmitted = false;
     this.durationSec = 0;
   }
 
@@ -269,14 +288,18 @@ export class FileRealtimeStreamer {
     { speed = 1.0, muted = false, startSec = 0.0, recorderUrl = './realtime/recorder.js' } = {},
   ) {
     this.aborted = false;
+    this.stoppedEmitted = false;
     this.durationSec = prepared.durationSec || 0;
 
     this.audioEl = new Audio(prepared.blobUrl);
     this.audioEl.preload = 'auto';
     this.audioEl.preservesPitch = true;
     this.audioEl.playbackRate = speed;
-    if (startSec > 0 && (this.durationSec <= 0 || startSec < this.durationSec)) {
-      this.audioEl.currentTime = startSec;
+    if (startSec > 0) {
+      await waitAudioMetadata(this.audioEl);
+      if (this.aborted || !this.audioEl) return;
+      const cap = this.durationSec || (Number.isFinite(this.audioEl.duration) ? this.audioEl.duration : Infinity);
+      if (startSec < cap) this.audioEl.currentTime = startSec;
     }
 
     this.ctx = new AudioContext({ sampleRate: TARGET_SR });
@@ -307,28 +330,40 @@ export class FileRealtimeStreamer {
     this.progressTimer = setInterval(emitProgress, 200);
 
     this.audioEl.onended = () => {
-      if (this.aborted) return;
-      clearInterval(this.progressTimer);
-      this.progressTimer = null;
-      this.capture?.requestStop();
+      if (this.aborted || this.stoppedEmitted) return;
       const total = this.durationSec || (Number.isFinite(this.audioEl?.duration) ? this.audioEl.duration : 0);
       this.onProgress?.(total, total);
-      let sent = 0;
-      const flushSilence = () => {
-        if (this.aborted) return;
-        if (sent < 5) {
-          this.onFrame?.(new Int16Array(CHUNK_SAMPLES).buffer);
-          sent += 1;
-          this.endTimer = setTimeout(flushSilence, 25);
-        } else {
-          this.onStopped?.();
-        }
-      };
-      flushSilence();
+      this._flushAndEmitStopped(5);
     };
 
     await this.audioEl.play();
     this._pumpLevel();
+  }
+
+  _flushAndEmitStopped(silenceFrames = 2) {
+    if (this.aborted || this.stoppedEmitted) return;
+    this.stoppedEmitted = true;
+    clearInterval(this.progressTimer);
+    this.progressTimer = null;
+    this.capture?.requestStop();
+    let sent = 0;
+    const flushSilence = () => {
+      if (this.aborted) return;
+      if (sent < silenceFrames) {
+        this.onFrame?.(new Int16Array(CHUNK_SAMPLES).buffer);
+        sent += 1;
+        this.endTimer = setTimeout(flushSilence, 25);
+      } else {
+        this.onStopped?.();
+      }
+    };
+    flushSilence();
+  }
+
+  requestStop() {
+    if (this.aborted || this.stoppedEmitted) return;
+    try { this.audioEl?.pause(); } catch {}
+    this._flushAndEmitStopped(2);
   }
 
   setMuted(muted) {

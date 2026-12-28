@@ -18,7 +18,17 @@ def float_audio_to_pcm16(samples: np.ndarray) -> bytes:
 def aggregate_jev_windows(windows: list[dict[str, Any]]) -> dict[str, Any]:
     """Merge per-window Jev results by taking the highest-risk signal across windows."""
     aggregated: dict[str, Any] = {}
-    emotion_priority = {"angry": 4, "fearful": 4, "sad": 3, "anxious": 2, "calm": 1}
+    choice_priorities: dict[str, dict[str, int]] = {
+        "emotion_state": {"angry": 4, "fearful": 4, "sad": 3, "anxious": 2, "calm": 1},
+        "acoustic_scene": {
+            "crying_distress": 5,
+            "shouting_conflict": 4,
+            "impact_alarm": 4,
+            "mic_tamper": 3,
+            "whispering": 2,
+            "normal_speech": 1,
+        },
+    }
     for win in windows:
         for key, entry in (win.get("results") or {}).items():
             if not isinstance(entry, dict):
@@ -38,8 +48,9 @@ def aggregate_jev_windows(windows: list[dict[str, Any]]) -> dict[str, Any]:
                 if better:
                     aggregated[key] = dict(entry)
             elif task == "choice":
-                cur_p = emotion_priority.get(str(cur.get("label") or "").lower(), 0)
-                new_p = emotion_priority.get(str(entry.get("label") or "").lower(), 0)
+                prio_map = choice_priorities.get(key) or choice_priorities["emotion_state"]
+                cur_p = prio_map.get(str(cur.get("label") or "").lower(), 0)
+                new_p = prio_map.get(str(entry.get("label") or "").lower(), 0)
                 if new_p > cur_p or (
                     new_p == cur_p and float(entry.get("confidence") or 0.0) > float(cur.get("confidence") or 0.0)
                 ):

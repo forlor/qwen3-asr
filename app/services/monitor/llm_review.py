@@ -24,7 +24,7 @@ _LLM_REVIEW_SYSTEM_PROMPT = """你是一名专业、严谨的司法与监所谈�
   "is_false_positive": true/false,
   "adjusted_risk_level": "none"|"low"|"medium"|"high"|"critical",
   "adjusted_risk_score": 0到100的数字,
-  "implicit_categories": ["仅在文本有明确证据时填写，如 self_harm/collusion/violence_escape/contraband"],
+  "implicit_categories": ["仅在文本有明确证据时填写，如 self_harm/collusion/violence_escape/contraband/dorm_bullying/abuse_insult/officer_confrontation/remote_crime_finance/family_crisis/covert"],
   "rationale": "简明中文研判理由（不超过80字）",
   "recommended_action": "处置建议（不超过60字）"
 }"""
@@ -35,9 +35,12 @@ _TEXTUAL_IMPLICIT_CATS: frozenset[str] = frozenset(
         "collusion",
         "violence_escape",
         "contraband",
+        "dorm_bullying",
+        "abuse_insult",
         "officer_confrontation",
         "remote_crime_finance",
         "family_crisis",
+        "covert",
     }
 )
 
@@ -75,7 +78,10 @@ def _apply_llm_review(
         parsed_score = None
 
     adj_level = str(review.get("adjusted_risk_level") or "").strip().lower()
-    if insufficient_text or (low_clarity_no_kw and not has_concrete_textual_implicit):
+    block_escalation = insufficient_text or (
+        low_clarity_no_kw and not has_concrete_textual_implicit
+    )
+    if block_escalation:
         if parsed_score is not None and parsed_score > base_score:
             parsed_score = base_score
         if adj_level in RISK_ORDER and RISK_ORDER[adj_level] > RISK_ORDER.get(base_level, 0):
@@ -88,7 +94,7 @@ def _apply_llm_review(
         if adj_level not in RISK_ORDER:
             updated["risk_level"] = score_to_risk_level(parsed_score)
 
-    implicit_cats = [] if insufficient_text else raw_implicit
+    implicit_cats = [] if block_escalation else raw_implicit
     for cat in implicit_cats:
         _add_cat(categories, cat)
     updated["categories"] = categories
