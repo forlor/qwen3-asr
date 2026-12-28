@@ -368,3 +368,22 @@ def test_jev_model_integrity_accepts_part_safetensors_shard(tmp_path: Path):
     # Removing the indexed shard must fail integrity check
     shard.unlink()
     assert _check_model_integrity_spec(spec)["ok"] is False
+
+
+def test_jev_server_imports_without_httpx():
+    """Isolated /opt/venv-jev must import app.services.jev.server without httpx installed."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; sys.modules['httpx'] = None; "
+        "import app.services.jev.server as s; "
+        "assert callable(s.create_app)"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"Importing jev.server failed without httpx:\n{res.stderr}"
