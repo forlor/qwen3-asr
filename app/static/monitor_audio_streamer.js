@@ -1,31 +1,43 @@
 /**
  * Browser WebAudio streamers for AsrServe realtime monitoring:
  * 1) MicStreamer: live microphone capture via /realtime/recorder.js AudioWorklet (16kHz PCM16).
- * 2) FileRealtimeStreamer: decodes any local audio file, resamples to 16kHz mono PCM16,
- *    plays it aloud through speakers, and streams 160ms PCM frames in sync with playback.
+ * 2) FileRealtimeStreamer: streams arbitrarily large recordings (even 2-hour+ M4A/MP3) via
+ *    HTMLAudioElement + AudioContext(16kHz) + stereo-to-mono downmix + AudioWorklet('recorder'),
+ *    using <10MB RAM with instant start, live seeking, speed control, and FFmpeg fallback.
  */
 
 const TARGET_SR = 16000;
 const CHUNK_SAMPLES = 2560; // 160ms @ 16kHz
 
-function floatToInt16(floatArr) {
-  const out = new Int16Array(floatArr.length);
-  for (let i = 0; i < floatArr.length; i++) {
-    const x = Math.max(-1, Math.min(1, floatArr[i]));
-    out[i] = Math.round(x * (x < 0 ? 32768 : 32767));
-  }
-  return out;
-}
-
-async function resampleTo16kMono(audioBuffer) {
-  const length = Math.max(1, Math.ceil(audioBuffer.duration * TARGET_SR));
-  const offline = new OfflineAudioContext(1, length, TARGET_SR);
-  const src = offline.createBufferSource();
-  src.buffer = audioBuffer;
-  src.connect(offline.destination);
-  src.start(0);
-  const rendered = await offline.startRendering();
-  return rendered.getChannelData(0);
+function probeAudioMetadata(blobUrl, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    const el = new Audio();
+    el.preload = 'metadata';
+    let settled = false;
+    const finish = (err, dur) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      el.onloadedmetadata = null;
+      el.ondurationchange = null;
+      el.onerror = null;
+      el.removeAttribute('src');
+      el.load();
+      if (err) reject(err);
+      else resolve(dur);
+    };
+    const timer = setTimeout(() => finish(new Error('音频元数据读取超时')), timeoutMs);
+    const check = () => {
+      if (Number.isFinite(el.duration) && el.duration > 0) finish(null, el.duration);
+    };
+    el.onloadedmetadata = () => {
+      if (Number.isFinite(el.duration) && el.duration > 0) finish(null, el.duration);
+      else if (el.duration === Infinity) el.currentTime = 1e7;
+    };
+    el.ondurationchange = check;
+    el.onerror = () => finish(new Error('浏览器无法原生解码该音频格式'));
+    el.src = blobUrl;
+  });
 }
 
 export class MicStreamer {
@@ -64,7 +76,7 @@ export class MicStreamer {
         this.onStopped?.();
         return;
       }
-      this.onFrame?.(data);
+      if (data?.byteLength > 0) this.onFrame?.(data);
     };
     source.connect(this.node);
     this.node.connect(this.ctx.destination);
@@ -103,84 +115,145 @@ export class MicStreamer {
 }
 
 export class FileRealtimeStreamer {
-  constructor({ onFrame, onProgress, onStopped, onLevel }) {
+  constructor({ onFrame, onProgress, onStopped, onLevel } = {}) {
     this.onFrame = onFrame;
     this.onProgress = onProgress;
     this.onStopped = onStopped;
     this.onLevel = onLevel;
+    this.audioEl = null;
     this.ctx = null;
-    this.source = null;
+    this.mediaSrc = null;
     this.gain = null;
+    this.monoMix = null;
+    this.worklet = null;
     this.analyser = null;
-    this.timerId = null;
+    this.progressTimer = null;
+    this.endTimer = null;
     this.rafId = null;
     this.aborted = false;
     this.durationSec = 0;
   }
 
-  async decodeArrayBuffer(arrayBuffer) {
-    const tmpCtx = new AudioContext();
+  async prepareFile(fileOrBlob, { name = 'audio', transcodeFn = null } = {}) {
+    let blobUrl = URL.createObjectURL(fileOrBlob);
+    let durationSec = 0;
     try {
-      const decoded = await tmpCtx.decodeAudioData(arrayBuffer.slice(0));
-      const mono16k = await resampleTo16kMono(decoded);
-      return { decoded, pcm16: floatToInt16(mono16k), durationSec: decoded.duration };
-    } finally {
-      if (tmpCtx.state !== 'closed') await tmpCtx.close();
+      durationSec = await probeAudioMetadata(blobUrl);
+    } catch (err) {
+      URL.revokeObjectURL(blobUrl);
+      if (!transcodeFn) throw err;
+      const wavBlob = await transcodeFn(fileOrBlob, name);
+      blobUrl = URL.createObjectURL(wavBlob);
+      try {
+        durationSec = await probeAudioMetadata(blobUrl);
+      } catch (err2) {
+        URL.revokeObjectURL(blobUrl);
+        throw err2;
+      }
     }
+    return {
+      blobUrl,
+      durationSec,
+      name,
+      revoke() {
+        URL.revokeObjectURL(blobUrl);
+      },
+    };
   }
 
-  async start(prepared, { speed = 1.0, muted = false } = {}) {
+  async start(
+    prepared,
+    { speed = 1.0, muted = false, startSec = 0.0, recorderUrl = './realtime/recorder.js' } = {},
+  ) {
     this.aborted = false;
-    this.durationSec = prepared.durationSec;
-    this.ctx = new AudioContext();
+    this.durationSec = prepared.durationSec || 0;
+
+    this.audioEl = new Audio(prepared.blobUrl);
+    this.audioEl.preload = 'auto';
+    this.audioEl.preservesPitch = true;
+    this.audioEl.playbackRate = speed;
+    if (startSec > 0 && (this.durationSec <= 0 || startSec < this.durationSec)) {
+      this.audioEl.currentTime = startSec;
+    }
+
+    this.ctx = new AudioContext({ sampleRate: TARGET_SR });
     await this.ctx.resume();
+    await this.ctx.audioWorklet.addModule(recorderUrl);
+
+    this.mediaSrc = this.ctx.createMediaElementSource(this.audioEl);
+    this.analyser = this.ctx.createAnalyser();
+    this.analyser.fftSize = 256;
+    this.mediaSrc.connect(this.analyser);
 
     this.gain = this.ctx.createGain();
     this.gain.gain.value = muted ? 0 : 1;
-    this.analyser = this.ctx.createAnalyser();
-    this.analyser.fftSize = 256;
+    this.mediaSrc.connect(this.gain);
+    this.gain.connect(this.ctx.destination);
 
-    this.source = this.ctx.createBufferSource();
-    this.source.buffer = prepared.decoded;
-    this.source.playbackRate.value = speed;
-    this.source.connect(this.gain);
-    this.gain.connect(this.analyser);
-    this.analyser.connect(this.ctx.destination);
-    this.source.start(0);
-    this._pumpLevel();
+    // Explicit stereo (L+R)/2 -> mono downmix before recorder worklet reads inputs[0][0]
+    this.monoMix = this.ctx.createGain();
+    this.monoMix.channelCount = 1;
+    this.monoMix.channelCountMode = 'explicit';
+    this.monoMix.channelInterpretation = 'speakers';
 
-    const pcm = prepared.pcm16;
-    const totalChunks = Math.ceil(pcm.length / CHUNK_SAMPLES);
-    const trailingSilenceChunks = 5; // 0.8s silence for VAD utterance close
-    const stepMs = (160 / speed);
-    const startedAt = performance.now();
-    let idx = 0;
-
-    const sendNext = () => {
-      if (this.aborted) return;
-      if (idx < totalChunks) {
-        const start = idx * CHUNK_SAMPLES;
-        const slice = pcm.slice(start, Math.min(pcm.length, start + CHUNK_SAMPLES));
-        if (slice.length > 0) this.onFrame?.(slice.buffer);
-        const curSec = Math.min(this.durationSec, ((idx + 1) * CHUNK_SAMPLES) / TARGET_SR);
-        this.onProgress?.(curSec, this.durationSec);
-        idx += 1;
-        const nextDue = startedAt + idx * stepMs;
-        this.timerId = setTimeout(sendNext, Math.max(4, nextDue - performance.now()));
-      } else if (idx < totalChunks + trailingSilenceChunks) {
-        this.onFrame?.(new Int16Array(CHUNK_SAMPLES).buffer);
-        idx += 1;
-        this.timerId = setTimeout(sendNext, Math.max(20, stepMs));
-      } else {
-        this.onProgress?.(this.durationSec, this.durationSec);
-        this.onStopped?.();
-      }
+    this.worklet = new AudioWorkletNode(this.ctx, 'recorder');
+    this.worklet.port.onmessage = ({ data }) => {
+      if (this.aborted || data === 'stopped') return;
+      if (data?.byteLength > 0) this.onFrame?.(data);
     };
-    sendNext();
+    this.mediaSrc.connect(this.monoMix);
+    this.monoMix.connect(this.worklet);
+    this.worklet.connect(this.ctx.destination);
+
+    const emitProgress = () => {
+      if (!this.audioEl || this.aborted) return;
+      const total = this.durationSec || (Number.isFinite(this.audioEl.duration) ? this.audioEl.duration : 0);
+      this.onProgress?.(this.audioEl.currentTime || 0, total);
+    };
+    this.audioEl.ontimeupdate = emitProgress;
+    this.progressTimer = setInterval(emitProgress, 200);
+
+    this.audioEl.onended = () => {
+      if (this.aborted) return;
+      clearInterval(this.progressTimer);
+      this.progressTimer = null;
+      this.worklet?.port.postMessage('stop');
+      const total = this.durationSec || (Number.isFinite(this.audioEl?.duration) ? this.audioEl.duration : 0);
+      this.onProgress?.(total, total);
+      // Send 0.8s trailing silence so server-side VAD flushes the final utterance cleanly
+      let sent = 0;
+      const flushSilence = () => {
+        if (this.aborted) return;
+        if (sent < 5) {
+          this.onFrame?.(new Int16Array(CHUNK_SAMPLES).buffer);
+          sent += 1;
+          this.endTimer = setTimeout(flushSilence, 25);
+        } else {
+          this.onStopped?.();
+        }
+      };
+      flushSilence();
+    };
+
+    await this.audioEl.play();
+    this._pumpLevel();
   }
 
   setMuted(muted) {
     if (this.gain) this.gain.gain.value = muted ? 0 : 1;
+  }
+
+  setSpeed(speed) {
+    if (this.audioEl && Number.isFinite(speed) && speed > 0) {
+      this.audioEl.playbackRate = speed;
+    }
+  }
+
+  seekTo(sec) {
+    if (this.audioEl && Number.isFinite(sec)) {
+      const cap = this.durationSec || (Number.isFinite(this.audioEl.duration) ? this.audioEl.duration : Infinity);
+      this.audioEl.currentTime = Math.max(0, Math.min(cap, sec));
+    }
   }
 
   _pumpLevel() {
@@ -197,17 +270,30 @@ export class FileRealtimeStreamer {
 
   async close() {
     this.aborted = true;
-    if (this.timerId) clearTimeout(this.timerId);
+    clearInterval(this.progressTimer);
+    clearTimeout(this.endTimer);
     if (this.rafId) cancelAnimationFrame(this.rafId);
-    this.timerId = null;
+    this.progressTimer = null;
+    this.endTimer = null;
     this.rafId = null;
     this.analyser = null;
-    try { this.source?.stop(); } catch {}
-    this.source?.disconnect();
+    if (this.audioEl) {
+      this.audioEl.ontimeupdate = null;
+      this.audioEl.onended = null;
+      try { this.audioEl.pause(); } catch {}
+      this.audioEl.removeAttribute('src');
+      this.audioEl.load();
+    }
+    this.mediaSrc?.disconnect();
     this.gain?.disconnect();
+    this.monoMix?.disconnect();
+    this.worklet?.disconnect();
     if (this.ctx && this.ctx.state !== 'closed') await this.ctx.close();
-    this.source = null;
+    this.audioEl = null;
+    this.mediaSrc = null;
     this.gain = null;
+    this.monoMix = null;
+    this.worklet = null;
     this.ctx = null;
   }
 }

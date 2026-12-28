@@ -719,3 +719,57 @@ def test_realtime_long_context_patrol_and_silence_jev_skip(tmp_path: Path):
         reset_jev_service_for_tests(None)
         reset_translation_service_for_tests(None)
         mon.close()
+
+
+def test_realtime_hotwords_demo_transcode_and_env_lf_hygiene(tmp_path: Path):
+    """Verify StreamConfig hotwords, /monitor-demo/transcode-wav cleanup, and .env LF endings."""
+    from fastapi import FastAPI
+    from pydantic import ValidationError
+    from app.api.v1.demo import router as demo_router
+    from app.services.realtime.protocol import StreamConfig
+
+    # 1) StreamConfig hotwords (string & list) + global default merge + validation
+    c1 = StreamConfig.model_validate({"context": "Languages: zh", "hotwords": "减刑, 假释"})
+    assert "减刑, 假释" in c1.upstream_payload()["context"]
+    c2 = StreamConfig.model_validate({"hotwords": ["减刑", "保外就医"]})
+    assert c2.upstream_payload()["context"] == "减刑, 保外就医"
+    with patch.object(settings, "ASR_DEFAULT_HOTWORDS", "监舍,计分考核"):
+        merged = StreamConfig.model_validate({"context": "Languages: zh"}).upstream_payload()["context"]
+        assert "Languages: zh" in merged and "监舍,计分考核" in merged
+    with pytest.raises(ValidationError):
+        StreamConfig.model_validate({"language": "Chinese"})
+    with pytest.raises(ValidationError):
+        StreamConfig.model_validate({"context": "a" * 2000, "hotwords": "b" * 100})
+
+    # 2) /monitor-demo/transcode-wav streams back 16kHz WAV and cleans up all temp files
+    temp_dir = tmp_path / "demo_tmp"
+    temp_dir.mkdir()
+    wav_bytes = _make_wav_bytes(duration_sec=0.5, sr=16000)
+
+    def _fake_convert(in_path: str, out_path: str, target_sr: int = 16000) -> str:
+        assert os.path.isfile(in_path)
+        assert target_sr == 16000
+        Path(out_path).write_bytes(wav_bytes)
+        return out_path
+
+    app = FastAPI()
+    app.include_router(demo_router)
+    with (
+        patch.object(settings, "API_KEY", None),
+        patch.object(settings, "API_KEYS", {}),
+        patch.object(settings, "TEMP_DIR", str(temp_dir)),
+        patch("app.api.v1.demo.convert_audio_to_wav", side_effect=_fake_convert),
+        TestClient(app) as client,
+    ):
+        resp = client.post(
+            "/monitor-demo/transcode-wav",
+            files={"file": ("weird.amr", wav_bytes, "application/octet-stream")},
+        )
+        assert resp.status_code == 200
+        assert resp.content[:4] == b"RIFF"
+    assert list(temp_dir.iterdir()) == []
+
+    # 3) .env contains ASR_DEFAULT_HOTWORDS and has pure LF line endings
+    env_raw = Path(".env").read_bytes()
+    assert b"\r\n" not in env_raw, ".env must use pure LF line endings"
+    assert b"ASR_DEFAULT_HOTWORDS=" in env_raw

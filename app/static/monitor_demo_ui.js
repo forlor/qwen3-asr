@@ -31,7 +31,12 @@ const $ = (id) => document.getElementById(id);
 
 export function fmtSec(sec) {
   const s = Math.max(0, Math.floor(sec || 0));
-  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return h > 0
+    ? `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+    : `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
 }
 
 export function setStatus(msg, isErr = false) {
@@ -81,7 +86,6 @@ export class MonitorDashboardUI {
     $('hitPills').textContent = '';
     setPlaceholder($('transcriptBox'), '实时识别文本将按发言逐句呈现，命中敏感词会即时标红高亮…');
     setPlaceholder($('alertsList'), '等待实时风险预警…');
-    $('progressFill').style.width = '0%';
     this.updateRiskBanner('none', 0, '会话已初始化，等待音频输入…', 'calm');
     for (const row of $('jevBars').querySelectorAll('.jev-row')) {
       row.querySelector('.bar-fill').style.width = '0%';

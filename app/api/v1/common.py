@@ -10,6 +10,7 @@ from typing import Any, Optional
 
 from fastapi.responses import JSONResponse
 
+from app.core.config import settings
 from app.core.exceptions import create_error_response
 from app.services.realtime.protocol import MAX_CONTEXT_CHARACTERS
 
@@ -52,6 +53,12 @@ def build_asr_context(
         return "", invalid_param_response(
             f"Combined prompt and hotwords exceed {MAX_CONTEXT_CHARACTERS} characters"
         )
+    default_hw = (settings.ASR_DEFAULT_HOTWORDS or "").strip()
+    if default_hw and default_hw not in context:
+        sep = "\n" if context else ""
+        budget = MAX_CONTEXT_CHARACTERS - len(context) - len(sep)
+        if budget > 0:
+            context = f"{context}{sep}{default_hw[:budget]}"
     return context, None
 
 

@@ -60,6 +60,7 @@ class Settings:
     REALTIME_VAD_THRESHOLD: float = 0.5
     REALTIME_VAD_MIN_SILENCE_MS: int = 320
     REALTIME_MAX_SESSION_SECONDS: int = 3600  # 0 表示不限制单连接时长
+    ASR_DEFAULT_HOTWORDS: str = ""  # 可选全局默认热词（逗号分隔，实时+离线自动生效）
 
     # 音频处理配置
     MAX_AUDIO_SIZE: int = 2048 * 1024 * 1024  # 2GB
@@ -175,6 +176,9 @@ class Settings:
         )
         self.R2T2_URL = os.getenv("R2T2_URL", "").strip().rstrip("/")
         self.R2T2_INTERNAL_TOKEN = os.getenv("R2T2_INTERNAL_TOKEN", "").strip()
+        self.ASR_DEFAULT_HOTWORDS = os.getenv(
+            "ASR_DEFAULT_HOTWORDS", self.ASR_DEFAULT_HOTWORDS
+        ).strip()
 
         # 音频处理配置
         # 支持简化格式：纯数字表示MB，或带单位（如 2048MB, 2GB）

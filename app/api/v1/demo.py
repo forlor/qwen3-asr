@@ -3,10 +3,22 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+from typing import Optional
 
-from fastapi import APIRouter
+from fastapi import APIRouter, File, Request, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse
+from starlette.background import BackgroundTask
+
+from app.core.exceptions import AuthenticationException
+from app.core.security import validate_token
+from app.utils.audio import (
+    cleanup_temp_file,
+    convert_audio_to_wav,
+    generate_temp_audio_path,
+    save_upload_file_to_temp_file,
+)
 
 router = APIRouter(tags=["Monitor Demo"])
 STATIC_DIR = Path(__file__).resolve().parents[2] / "static"
@@ -42,3 +54,33 @@ async def monitor_demo_ui_js():
 @router.get("/monitor-demo/app.js", include_in_schema=False)
 async def monitor_demo_js():
     return FileResponse(STATIC_DIR / "monitor_demo.js", media_type="text/javascript")
+
+
+@router.post("/monitor-demo/transcode-wav", include_in_schema=False)
+async def monitor_demo_transcode_wav(
+    request: Request, file: UploadFile = File(...)
+):
+    """Server-side FFmpeg fallback for audio codecs browsers cannot demux natively."""
+    valid, msg = validate_token(request)
+    if not valid:
+        raise AuthenticationException(msg, "monitor_demo_transcode")
+
+    in_path: Optional[str] = None
+    out_path: Optional[str] = None
+    try:
+        in_path, _ = await save_upload_file_to_temp_file(file)
+        out_path = generate_temp_audio_path(prefix="demo_preview", suffix=".wav")
+        await asyncio.to_thread(convert_audio_to_wav, in_path, out_path, 16000)
+        return FileResponse(
+            out_path,
+            media_type="audio/wav",
+            filename="preview_16k.wav",
+            background=BackgroundTask(cleanup_temp_file, out_path),
+        )
+    except BaseException:
+        if out_path:
+            cleanup_temp_file(out_path)
+        raise
+    finally:
+        if in_path:
+            cleanup_temp_file(in_path)

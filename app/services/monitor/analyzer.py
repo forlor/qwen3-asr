@@ -40,6 +40,7 @@ class OfflineMonitorAnalyzer:
     async def _run_asr_and_retain_wav(
         self, audio_path: str, *, language: str, enable_diarization: bool
     ) -> tuple[dict[str, Any], Optional[str]]:
+        from app.api.v1.common import build_asr_context
         from app.api.v1.openai_compatible import ResponseFormat, build_transcription_payload
         from app.services.asr.offline_transcription_service import (
             OfflineTranscriptionOptions,
@@ -47,11 +48,7 @@ class OfflineMonitorAnalyzer:
         )
 
         retained_wav = generate_temp_audio_path(prefix="mon_norm", suffix=".wav")
-        lang_hint = (
-            f"Languages: {language.strip()}"
-            if language and language.strip() and language.strip().lower() != "auto"
-            else ""
-        )
+        lang_hint, _ = build_asr_context(language, None, None)
         inference_task = await get_offline_transcription_service().start_transcription(
             audio_data=None,
             uploaded_path=audio_path,

@@ -2,9 +2,9 @@
 
 import asyncio
 from collections import deque
-from typing import Literal, Optional
+from typing import Literal, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.core.config import OFFLINE_MAX_SECONDS, settings
 
@@ -63,13 +63,51 @@ class StreamMonitorConfig(BaseModel):
 class StreamConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     context: str = Field(default="", max_length=MAX_CONTEXT_CHARACTERS)
+    hotwords: Optional[Union[str, list[str]]] = None
     translation: Optional[StreamTranslationConfig] = None
     tts: Optional[StreamTTSConfig] = None
     monitor: Optional[StreamMonitorConfig] = None
 
+    def _normalized_hotwords(self) -> str:
+        if self.hotwords is None:
+            return ""
+        if isinstance(self.hotwords, list):
+            cleaned: list[str] = []
+            for item in self.hotwords:
+                word = str(item).strip()
+                if not word or any(ch in word for ch in "<>\r\n"):
+                    raise ValueError(
+                        "Hotwords must be nonempty single-line terms without < or >"
+                    )
+                cleaned.append(word)
+            return ", ".join(cleaned)
+        return self.hotwords.strip()
+
+    @model_validator(mode="after")
+    def _validate_combined_context(self) -> "StreamConfig":
+        hw = self._normalized_hotwords()
+        if hw:
+            combined = "\n".join(p for p in (self.context.strip(), hw) if p)
+            if len(combined) > MAX_CONTEXT_CHARACTERS:
+                raise ValueError(
+                    f"Combined context and hotwords exceed {MAX_CONTEXT_CHARACTERS} characters"
+                )
+        return self
+
     def upstream_payload(self) -> dict[str, str]:
-        """Strip gateway-only fields before sending to the private R2T2 engine."""
-        return {"context": self.context}
+        """Strip gateway-only fields and merge hotwords + global defaults for R2T2."""
+        hw = self._normalized_hotwords()
+        default_hw = (settings.ASR_DEFAULT_HOTWORDS or "").strip()
+        if not hw and not default_hw:
+            return {"context": self.context}
+        parts = [p for p in (self.context.strip(), hw) if p]
+        merged = "\n".join(parts)
+        if default_hw and default_hw not in merged:
+            sep = "\n" if merged else ""
+            budget = MAX_CONTEXT_CHARACTERS - len(merged) - len(sep)
+            if budget > 0:
+                merged = f"{merged}{sep}{default_hw[:budget]}"
+        return {"context": merged}
 
 
 class StreamError(Exception):

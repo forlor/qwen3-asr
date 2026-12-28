@@ -178,6 +178,7 @@ async def service_status(request: Request):
         "device": settings.DEVICE,
         "vad_mode": settings.REALTIME_VAD_MODE,
         "realtime_max_session_seconds": settings.REALTIME_MAX_SESSION_SECONDS,
+        "asr_default_hotwords": settings.ASR_DEFAULT_HOTWORDS,
         "offline_no_diarization_segmenter": settings.OFFLINE_NO_DIARIZATION_SEGMENTER,
         "loaded_models": runtime_router.get_loaded_model_ids(),
         "gpu_memory": mem.get("gpu_memory"),

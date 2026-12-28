@@ -32,10 +32,34 @@ const ui = new MonitorDashboardUI({ apiUrl, authHeaders, hasApiKey });
 let mode = 'file';
 let preparedFile = null;
 let preparedName = '';
+let seekSec = 0;
+let isScrubbing = false;
 let ws = null;
 let streamer = null;
 let running = false;
 let connectTimer = null;
+
+function setPreparedFile(nextPrepared, name) {
+  if (preparedFile?.revoke) preparedFile.revoke();
+  preparedFile = nextPrepared;
+  preparedName = name;
+  seekSec = 0;
+  $('seekSlider').value = '0';
+  $('playbackTime').textContent = `00:00 / ${fmtSec(nextPrepared.durationSec)}`;
+}
+
+async function transcodeViaServer(fileOrBlob, name) {
+  setStatus(`浏览器不支持原生解码 ${name}，正在调用服务端 FFmpeg 自动转码为 16kHz WAV …`);
+  const form = new FormData();
+  form.append('file', fileOrBlob, name || 'audio.bin');
+  const resp = await fetch(apiUrl('/monitor-demo/transcode-wav'), {
+    method: 'POST',
+    headers: authHeaders(),
+    body: form,
+  });
+  if (!resp.ok) throw new Error(`服务端转码失败 HTTP ${resp.status}`);
+  return resp.blob();
+}
 
 async function cleanupSession(statusMsg = null, isErr = false) {
   clearTimeout(connectTimer);
@@ -53,9 +77,10 @@ async function startActiveStreamer() {
   const sendFrame = (buf) => {
     if (ws?.readyState === WebSocket.OPEN && ws.bufferedAmount < 32000 * 6) ws.send(buf);
   };
+  const recorderUrl = apiUrl('/realtime/recorder.js');
   if (mode === 'mic') {
     streamer = new MicStreamer({
-      recorderUrl: apiUrl('/realtime/recorder.js'),
+      recorderUrl,
       onFrame: sendFrame,
       onStopped: () => { if (ws?.readyState === WebSocket.OPEN) ws.send('end'); },
       onLevel: (buf) => ui.drawWave(buf, running),
@@ -68,8 +93,11 @@ async function startActiveStreamer() {
   streamer = new FileRealtimeStreamer({
     onFrame: sendFrame,
     onProgress: (cur, total) => {
-      $('progressFill').style.width = `${total > 0 ? Math.min(100, (cur / total) * 100) : 0}%`;
-      $('playbackTime').textContent = `${fmtSec(cur)} / ${fmtSec(total)}`;
+      if (!isScrubbing) {
+        seekSec = cur;
+        $('seekSlider').value = total > 0 ? String(Math.min(1000, Math.round((cur / total) * 1000))) : '0';
+        $('playbackTime').textContent = `${fmtSec(cur)} / ${fmtSec(total)}`;
+      }
     },
     onStopped: () => {
       setStatus('播放完毕，正在等待末尾研判结果汇总…');
@@ -77,8 +105,13 @@ async function startActiveStreamer() {
     },
     onLevel: (buf) => ui.drawWave(buf, running),
   });
-  await streamer.start(preparedFile, { speed, muted: $('muteToggle').checked });
-  setStatus(`🎵 正在以 ${speed}x 实时播放并监测：${preparedName}`);
+  await streamer.start(preparedFile, {
+    speed,
+    muted: $('muteToggle').checked,
+    startSec: seekSec,
+    recorderUrl,
+  });
+  setStatus(`🎵 正在以 ${speed}x 实时播放并监测：${preparedName}（可拖动进度条跳转）`);
 }
 
 async function handleWsEvent(ev) {
@@ -118,8 +151,10 @@ async function startSession() {
   ws = new WebSocket(url);
   connectTimer = setTimeout(() => cleanupSession('WebSocket 连接超时，请检查服务状态。', true), 15000);
   ws.onopen = () => {
+    const hotwords = $('cfgHotwords').value.trim();
     ws.send(JSON.stringify({
       context: 'Languages: zh',
+      ...(hotwords ? { hotwords } : {}),
       monitor: {
         enabled: true,
         enable_keywords: true,
@@ -141,16 +176,16 @@ async function startSession() {
 }
 
 async function loadLocalAudioFile(file) {
-  setStatus(`正在解码并重采样至 16kHz：${file.name} …`);
+  if (running) await cleanupSession();
+  setStatus(`正在加载录音元数据（流式播放模式，支持数小时长录音）：${file.name} …`);
   try {
-    const tmp = new FileRealtimeStreamer({});
-    preparedFile = await tmp.decodeArrayBuffer(await file.arrayBuffer());
-    preparedName = file.name;
-    $('fileLabel').textContent = `已加载：${file.name}（${fmtSec(preparedFile.durationSec)}）`;
-    $('playbackTime').textContent = `00:00 / ${fmtSec(preparedFile.durationSec)}`;
-    setStatus(`已就绪：${file.name}，点击「开始实时监测」即可边播放边实时研判`);
+    const tmp = new FileRealtimeStreamer();
+    const prepared = await tmp.prepareFile(file, { name: file.name, transcodeFn: transcodeViaServer });
+    setPreparedFile(prepared, file.name);
+    $('fileLabel').textContent = `已加载：${file.name}（${fmtSec(prepared.durationSec)}）`;
+    setStatus(`已就绪：${file.name}（${fmtSec(prepared.durationSec)}），可直接点击「开始实时监测」或先拖动进度条指定起点`);
   } catch (err) {
-    setStatus(`音频解码失败：${err.message || '请确认音频格式受浏览器支持'}`, true);
+    setStatus(`音频加载失败：${err.message || '请确认音频文件完整有效'}`, true);
   }
 }
 
@@ -177,11 +212,11 @@ async function generateDemoClip(kind) {
       }),
     });
     if (!resp.ok) throw new Error(`合成失败 HTTP ${resp.status}`);
-    const tmp = new FileRealtimeStreamer({});
-    preparedFile = await tmp.decodeArrayBuffer(await resp.arrayBuffer());
-    preparedName = cfg.name;
-    $('fileLabel').textContent = `已生成演示音：${cfg.name}（${fmtSec(preparedFile.durationSec)}）`;
-    $('playbackTime').textContent = `00:00 / ${fmtSec(preparedFile.durationSec)}`;
+    const wavBlob = await resp.blob();
+    const tmp = new FileRealtimeStreamer();
+    const prepared = await tmp.prepareFile(wavBlob, { name: cfg.name });
+    setPreparedFile(prepared, cfg.name);
+    $('fileLabel').textContent = `已生成演示音：${cfg.name}（${fmtSec(prepared.durationSec)}）`;
     await startSession();
   } catch (err) {
     setStatus(`生成演示音失败：${err.message}`, true);
@@ -193,10 +228,17 @@ async function generateDemoClip(kind) {
 async function refreshServerStatus() {
   try {
     const resp = await fetch(apiUrl('/v1/status'), { headers: authHeaders() });
-    if (resp.ok) ui.updateStatusPills(await resp.json());
+    if (!resp.ok) return;
+    const st = await resp.json();
+    ui.updateStatusPills(st);
+    const hwInput = $('cfgHotwords');
+    if (st.asr_default_hotwords && !hwInput.dataset.edited) {
+      hwInput.value = st.asr_default_hotwords;
+    }
   } catch {}
 }
 
+$('cfgHotwords').oninput = () => { $('cfgHotwords').dataset.edited = '1'; };
 for (const tab of [$('tabFile'), $('tabMic')]) {
   tab.onclick = () => {
     if (running) return;
@@ -218,6 +260,21 @@ dz.ondrop = (e) => {
   e.preventDefault(); dz.classList.remove('dragover');
   if (e.dataTransfer?.files?.[0]) loadLocalAudioFile(e.dataTransfer.files[0]);
 };
+$('seekSlider').oninput = () => {
+  if (!preparedFile?.durationSec) return;
+  isScrubbing = true;
+  const target = (Number($('seekSlider').value) / 1000) * preparedFile.durationSec;
+  $('playbackTime').textContent = `${fmtSec(target)} / ${fmtSec(preparedFile.durationSec)}`;
+};
+$('seekSlider').onchange = () => {
+  isScrubbing = false;
+  if (!preparedFile?.durationSec) return;
+  seekSec = (Number($('seekSlider').value) / 1000) * preparedFile.durationSec;
+  if (running && streamer?.seekTo) streamer.seekTo(seekSec);
+};
+$('speedSelect').onchange = () => {
+  if (running && streamer?.setSpeed) streamer.setSpeed(Number($('speedSelect').value));
+};
 $('muteToggle').onchange = () => { if (streamer?.setMuted) streamer.setMuted($('muteToggle').checked); };
 $('btnStart').onclick = startSession;
 $('btnStop').onclick = async () => {
@@ -231,7 +288,15 @@ $('btnStop').onclick = async () => {
     await cleanupSession('已手动停止监测');
   }
 };
-$('btnClear').onclick = () => { if (!running) ui.reset(); };
+$('btnClear').onclick = () => {
+  if (running) return;
+  ui.reset();
+  if (preparedFile) {
+    seekSec = 0;
+    $('seekSlider').value = '0';
+    $('playbackTime').textContent = `00:00 / ${fmtSec(preparedFile.durationSec)}`;
+  }
+};
 $('btnGenRisk').onclick = () => generateDemoClip('risk');
 $('btnGenPolicy').onclick = () => generateDemoClip('policy');
 $('btnGenCalm').onclick = () => generateDemoClip('calm');
@@ -252,6 +317,10 @@ $('btnAddKw').onclick = async () => {
     setStatus(`添加敏感词失败：${err.message}`, true);
   }
 };
-window.addEventListener('pagehide', () => { ui.revokeBlobUrls(); cleanupSession(); });
+window.addEventListener('pagehide', () => {
+  if (preparedFile?.revoke) preparedFile.revoke();
+  ui.revokeBlobUrls();
+  cleanupSession();
+});
 refreshServerStatus();
 setInterval(refreshServerStatus, 10000);

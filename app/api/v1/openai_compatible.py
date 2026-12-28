@@ -607,22 +607,11 @@ async def create_transcription(
             )
             return JSONResponse(content=response_data, status_code=401)
 
-        language_hint = (
-            f"Languages: {language.strip()}"
-            if language and language.strip() and language.strip().lower() != "auto"
-            else ""
-        )
-        context = "\n".join(
-            value.strip()
-            for value in (language_hint, prompt or "", hotwords or "")
-            if value.strip()
-        )
-        if len(context) > MAX_CONTEXT_CHARACTERS:
-            response_data = create_error_response(
-                error_code="INVALID_PARAMETER",
-                message=f"Combined prompt and hotwords exceed {MAX_CONTEXT_CHARACTERS} characters",
-            )
-            return JSONResponse(content=response_data, status_code=400)
+        from .common import build_asr_context
+
+        context, ctx_err = build_asr_context(language, prompt, hotwords)
+        if ctx_err is not None:
+            return ctx_err
 
         transcription_service = get_offline_transcription_service()
         inference_task = await transcription_service.start_transcription(
