@@ -124,7 +124,6 @@ DEFAULT_MONITOR_PRESETS: list[str] = [
     "tamper_masking",
     "emotion_state",
     "audio_quality",
-    "risk_severity",
 ]
 
 DEFAULT_REALTIME_PRESETS: list[str] = [

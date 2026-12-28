@@ -127,8 +127,8 @@ def evaluate_risk(
         reasons.append(f"Jev 声学研判检测到拍桌/撞击/异响（概率 {abnormal_p:.2f}）")
 
     whisper_p = _noul_prob("whisper_covert")
-    if whisper_p >= 0.65:
-        score += 20.0 + 15.0 * (whisper_p - 0.65) / 0.35
+    if whisper_p >= 0.78:
+        score += 20.0 + 15.0 * (whisper_p - 0.78) / 0.22
         _add_cat("covert")
         reasons.append(f"Jev 声学研判检测到刻意耳语/低声密谋（概率 {whisper_p:.2f}）")
 
