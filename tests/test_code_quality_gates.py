@@ -334,3 +334,37 @@ def test_realtime_monitor_o1_tail_scan_hit_preservation_and_no_duplicate_session
         assert bridge.has_unevaluated_tail() is False
     finally:
         mon.close()
+
+
+def test_jev_model_integrity_accepts_part_safetensors_shard(tmp_path: Path):
+    """Verify get_jev_model_asset() accepts FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny's part-00001.safetensors."""
+    import json
+    from app.services.asr.model_capabilities import get_jev_model_asset
+    from app.utils.model_loader import ModelIntegritySpec, _check_model_integrity_spec
+
+    asset = get_jev_model_asset()
+    model_dir = tmp_path / "Qwen-Audio-3.1-Jev-Tiny"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text('{"model_type":"qwen_audio_jev"}', encoding="utf-8")
+    (model_dir / "mel_filters.npz").write_bytes(b"mel")
+    (model_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (model_dir / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+    (model_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"audio_encoder.weight": "part-00001.safetensors"}}),
+        encoding="utf-8",
+    )
+    shard = model_dir / "part-00001.safetensors"
+    shard.write_bytes(b"x" * 1024)
+
+    spec = ModelIntegritySpec(
+        description=asset.description,
+        path=model_dir,
+        required_patterns=asset.required_patterns,
+        alternative_required_patterns=asset.alternative_required_patterns,
+        min_total_size_bytes=512,
+    )
+    assert _check_model_integrity_spec(spec)["ok"] is True
+
+    # Removing the indexed shard must fail integrity check
+    shard.unlink()
+    assert _check_model_integrity_spec(spec)["ok"] is False

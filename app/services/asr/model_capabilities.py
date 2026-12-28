@@ -101,10 +101,15 @@ def get_jev_model_asset() -> ModelAsset:
     return ModelAsset(
         model_id=JEV_MODEL_ID,
         description="Qwen-Audio-3.1-Jev-Tiny",
-        required_patterns=("config.json",),
+        required_patterns=(
+            "config.json",
+            "mel_filters.npz",
+            "tokenizer.json",
+            "tokenizer_config.json",
+        ),
         alternative_required_patterns=(
             ("model.safetensors",),
-            ("model.safetensors.index.json", "model-*.safetensors"),
+            ("model.safetensors.index.json", "*.safetensors"),
         ),
         min_total_size_bytes=500_000_000,
         local_dir=settings.JEV_MODEL_PATH,
