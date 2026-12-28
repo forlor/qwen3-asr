@@ -139,6 +139,16 @@ def _score_jev_signals(
         _add_cat(categories, "distress")
         reasons.append(f"Jev 声学研判检测到哭泣/尖叫/呼救（概率 {distress_p:.2f}）")
 
+    aggression_p = _noul_prob(jev, "verbal_aggression")
+    if aggression_p >= 0.65:
+        w = (22.0 + 20.0 * (aggression_p - 0.65) / 0.35) * trust
+        if calm_quiet_conflict:
+            w *= 0.40
+        score += w
+        if w >= 14.0:
+            _add_cat(categories, "abuse_insult")
+            reasons.append(f"Jev 声学研判检测到辱骂/恶狠恐吓语气（概率 {aggression_p:.2f}）")
+
     abnormal_p = _noul_prob(jev, "abnormal_sound")
     if abnormal_p >= 0.6:
         w = (24.0 + 20.0 * (abnormal_p - 0.6) / 0.4) * trust
@@ -257,6 +267,94 @@ _LLM_REVIEW_SYSTEM_PROMPT = """你是一名专业、严谨的司法与监所谈�
 }"""
 
 
+_TEXTUAL_IMPLICIT_CATS: frozenset[str] = frozenset(
+    {
+        "self_harm",
+        "collusion",
+        "violence_escape",
+        "contraband",
+        "officer_confrontation",
+        "remote_crime_finance",
+        "family_crisis",
+    }
+)
+
+
+def _apply_llm_review(
+    base_assessment: dict[str, Any],
+    review: dict[str, Any],
+    *,
+    snippet: str,
+    keyword_hits: list[dict[str, Any]],
+    acoustic_features: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    updated = dict(base_assessment)
+    categories = list(updated.get("categories") or [])
+    reasons = list(updated.get("reasons") or [])
+
+    base_score = float(base_assessment.get("risk_score") or 0.0)
+    base_level = str(base_assessment.get("risk_level") or "none")
+    raw_implicit = [
+        str(c).strip() for c in (review.get("implicit_categories") or []) if str(c).strip()
+    ]
+    insufficient_text = (not keyword_hits) and (len(snippet) < 12)
+    low_clarity_no_kw = bool(acoustic_features.get("low_clarity_audio")) and (not keyword_hits)
+    has_concrete_textual_implicit = len(snippet) >= 15 and any(
+        c in _TEXTUAL_IMPLICIT_CATS for c in raw_implicit
+    )
+
+    parsed_score: Optional[float] = None
+    try:
+        if review.get("adjusted_risk_score") is not None:
+            parsed_score = round(min(100.0, max(0.0, float(review["adjusted_risk_score"]))), 2)
+    except (TypeError, ValueError):
+        parsed_score = None
+
+    adj_level = str(review.get("adjusted_risk_level") or "").strip().lower()
+    if insufficient_text or (low_clarity_no_kw and not has_concrete_textual_implicit):
+        if parsed_score is not None and parsed_score > base_score:
+            parsed_score = base_score
+        if adj_level in RISK_ORDER and RISK_ORDER[adj_level] > RISK_ORDER.get(base_level, 0):
+            adj_level = base_level
+
+    if adj_level in RISK_ORDER:
+        updated["risk_level"] = adj_level
+    if parsed_score is not None:
+        updated["risk_score"] = parsed_score
+        if adj_level not in RISK_ORDER:
+            updated["risk_level"] = score_to_risk_level(parsed_score)
+
+    implicit_cats = [] if insufficient_text else raw_implicit
+    for cat in implicit_cats:
+        _add_cat(categories, cat)
+    updated["categories"] = categories
+
+    rationale = str(review.get("rationale") or "").strip()
+    if rationale:
+        reasons.append(f"大模型语义复核：{rationale}")
+        updated["reasons"] = reasons
+        updated["summary"] = (
+            f"大模型复核判定误报并降级：{rationale}"
+            if review.get("is_false_positive")
+            else "；".join(reasons[:4])
+        )
+
+    rec_action = str(review.get("recommended_action") or "").strip()
+    if rec_action:
+        updated["recommended_action"] = rec_action
+
+    review_meta = {
+        "applied": True,
+        "confirmed": bool(review.get("confirmed", not review.get("is_false_positive", False))),
+        "is_false_positive": bool(review.get("is_false_positive", False)),
+        "adjusted_risk_level": updated["risk_level"],
+        "adjusted_risk_score": updated["risk_score"],
+        "implicit_categories": implicit_cats,
+        "rationale": rationale,
+    }
+    return updated, review_meta
+
+
 async def review_with_llm(
     *,
     text: str,
@@ -295,6 +393,11 @@ async def review_with_llm(
             "noise_floor_db": acoustic_features.get("noise_floor_db"),
             "estimated_snr_db": acoustic_features.get("estimated_snr_db"),
             "low_clarity_audio": acoustic_features.get("low_clarity_audio", False),
+            "jev_reliability": (
+                "low_clarity_narrowband_or_noisy"
+                if acoustic_features.get("low_clarity_audio", False)
+                else "normal"
+            ),
             "anomalies": acoustic_features.get("anomalies", []),
         },
         "base_assessment": {
@@ -318,62 +421,10 @@ async def review_with_llm(
     if not isinstance(review, dict):
         return base_assessment, None
 
-    updated = dict(base_assessment)
-    categories = list(updated.get("categories") or [])
-    reasons = list(updated.get("reasons") or [])
-
-    base_score = float(base_assessment.get("risk_score") or 0.0)
-    base_level = str(base_assessment.get("risk_level") or "none")
-    insufficient_text = (not keyword_hits) and (len(snippet) < 8)
-    low_clarity_no_kw = bool(acoustic_features.get("low_clarity_audio")) and (not keyword_hits)
-
-    parsed_score: Optional[float] = None
-    try:
-        if review.get("adjusted_risk_score") is not None:
-            parsed_score = round(min(100.0, max(0.0, float(review["adjusted_risk_score"]))), 2)
-    except (TypeError, ValueError):
-        parsed_score = None
-
-    adj_level = str(review.get("adjusted_risk_level") or "").strip().lower()
-    if insufficient_text or low_clarity_no_kw:
-        if parsed_score is not None and parsed_score > base_score:
-            parsed_score = base_score
-        if adj_level in RISK_ORDER and RISK_ORDER[adj_level] > RISK_ORDER.get(base_level, 0):
-            adj_level = base_level
-
-    if adj_level in RISK_ORDER:
-        updated["risk_level"] = adj_level
-    if parsed_score is not None:
-        updated["risk_score"] = parsed_score
-        if adj_level not in RISK_ORDER:
-            updated["risk_level"] = score_to_risk_level(parsed_score)
-
-    implicit_cats = [] if insufficient_text else (review.get("implicit_categories") or [])
-    for cat in implicit_cats:
-        _add_cat(categories, str(cat).strip())
-    updated["categories"] = categories
-
-    rationale = str(review.get("rationale") or "").strip()
-    if rationale:
-        reasons.append(f"大模型语义复核：{rationale}")
-        updated["reasons"] = reasons
-        updated["summary"] = (
-            f"大模型复核判定误报并降级：{rationale}"
-            if review.get("is_false_positive")
-            else "；".join(reasons[:4])
-        )
-
-    rec_action = str(review.get("recommended_action") or "").strip()
-    if rec_action:
-        updated["recommended_action"] = rec_action
-
-    review_meta = {
-        "applied": True,
-        "confirmed": bool(review.get("confirmed", not review.get("is_false_positive", False))),
-        "is_false_positive": bool(review.get("is_false_positive", False)),
-        "adjusted_risk_level": updated["risk_level"],
-        "adjusted_risk_score": updated["risk_score"],
-        "implicit_categories": implicit_cats,
-        "rationale": rationale,
-    }
-    return updated, review_meta
+    return _apply_llm_review(
+        base_assessment,
+        review,
+        snippet=snippet,
+        keyword_hits=keyword_hits,
+        acoustic_features=acoustic_features,
+    )

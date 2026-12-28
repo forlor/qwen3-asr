@@ -48,6 +48,8 @@ def test_ast_no_god_classes_or_god_functions():
         *sorted(Path("app/services/monitor").glob("*.py")),
         Path("app/services/realtime/gateway.py"),
         Path("app/services/realtime/sidecars.py"),
+        Path("app/services/realtime/speakers.py"),
+        Path("app/utils/diarization_audio.py"),
         Path("app/api/v1/demo.py"),
     ]
     max_file_lines = 450
@@ -532,4 +534,188 @@ def test_low_clarity_near_far_talk_suppresses_false_positives_and_llm_hallucinat
         assert bridge._should_emit_alert("medium", ["conflict", "abnormal_sound"]) is False
         assert bridge._should_emit_alert("high", ["conflict"]) is True  # escalation allowed
     finally:
+        mon.close()
+
+
+def test_quiet_speaker_agc_and_soft_probability_diarization():
+    """Verify AGC boosts quiet speech without touching silence and soft speaker probs are recovered."""
+    import torch
+    from app.services.realtime.speakers import SpeakerStream
+    from app.utils.diarization_audio import (
+        level_audio_for_diarization,
+        supplement_soft_speaker_segments,
+    )
+
+    sr = 16000
+    # 1) Pure silence stays exact zeros
+    zeros = np.zeros(sr, dtype=np.float32)
+    assert np.allclose(level_audio_for_diarization(zeros, sr), 0.0)
+
+    # 2) Quiet -35 dB sine wave is boosted >3x without clipping and preserves sign
+    t = np.linspace(0.0, 1.0, sr, endpoint=False)
+    quiet = (np.sin(2.0 * np.pi * 300.0 * t) * 0.018).astype(np.float32)
+    leveled = level_audio_for_diarization(quiet, sr)
+    assert float(np.sqrt(np.mean(leveled ** 2))) > float(np.sqrt(np.mean(quiet ** 2))) * 3.0
+    assert float(np.max(np.abs(leveled))) <= 0.98
+
+    # 3) Soft-segment recovery recovers distinct quiet speaker (0.34 vs 0.02) and ignores tied 0.5 mocks
+    probs = np.full((100, 8), 0.02, dtype=np.float32)
+    probs[20:70, 2] = 0.34
+    recovered = supplement_soft_speaker_segments([], probs, frame_seconds=0.01, duration=1.0)
+    assert len(recovered) == 1 and recovered[0]["Speaker"] == 2
+    assert recovered[0]["Start"] == pytest.approx(0.2, abs=0.02)
+    assert recovered[0]["End"] == pytest.approx(0.7, abs=0.02)
+
+    tied_mock = np.full((100, 8), 0.5, dtype=np.float32)
+    assert supplement_soft_speaker_segments([], tied_mock, frame_seconds=0.01, duration=1.0) == []
+
+    # 4) Realtime SpeakerStream labels soft utterance (~0.32 sigmoid on col 1) as 说话人1
+    class _SoftProc:
+        num_samples_first_audio_chunk = 16000
+        num_samples_per_audio_chunk = 16000
+        feature_extractor = SimpleNamespace(win_length=400)
+
+        def audio_chunk_start(self, frame):
+            return frame * 160
+
+        def __call__(self, audio, **_):
+            frames = len(audio) // 160
+            logits = torch.full((1, frames, 8), -4.0)
+            logits[0, :, 1] = -0.75  # sigmoid(-0.75) ~= 0.32
+            return SimpleNamespace(to=lambda *a, **k: {"logits": logits})
+
+    class _SoftModel:
+        device, dtype = "cpu", torch.float32
+
+        def __call__(self, logits, speaker_cache):
+            return SimpleNamespace(logits=logits, speaker_cache=1)
+
+    diarizer = SimpleNamespace(streaming_parts=lambda: (_SoftModel(), _SoftProc()))
+    with patch("app.services.realtime.speakers.get_speaker_diarizer", return_value=diarizer):
+        stream = SpeakerStream()
+    pcm_q = (np.clip(quiet, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+    stream.feed(pcm_q)
+    stream.utterance(0, 0, 1000)
+    stream.ended = True
+    events = asyncio.run(stream.advance())
+    assert events == [{"utterance": 0, "speaker": "说话人1"}]
+
+
+def test_prison_multi_scenario_keywords_auto_upgrade_and_homophone_safety(tmp_path: Path):
+    """Verify existing DB upgrades to 210+ prison terms without overwriting user edits or homophone FPs."""
+    from app.services.monitor import KeywordDetector, SQLiteMonitorStore
+
+    store = SQLiteMonitorStore(str(tmp_path / "upgrade.db"))
+    try:
+        # Simulate pre-existing DB with custom disabled word + custom extra word
+        store.upsert_keyword(word="自杀", category="self_harm", severity="critical", match_mode="both", enabled=False)
+        store.upsert_keyword(word="自定义暗号", category="custom", severity="high", match_mode="exact", enabled=True)
+
+        detector = KeywordDetector(store, seed_defaults=True)
+        assert detector.keyword_count >= 210
+
+        # Existing disabled record must NOT be overwritten by seed_missing
+        all_rows = {r.word: r for r in store.list_keywords(enabled_only=False, limit=1000)}
+        assert all_rows["自杀"].enabled is False
+        assert "自定义暗号" in all_rows
+
+        # Everyday sentences with toneless-pinyin neighbors must produce 0 false positives
+        benign = "收集先进经验，上调任职名单，胸怀抱负，按时参加学习活动"
+        assert detector.scan(benign, enable_pinyin=True) == []
+
+        # Multi-scenario prison risk sentences must hit accurately
+        hits_dorm = detector.scan("不交保护费的话，今天夜里收拾你", enable_pinyin=True)
+        assert any(h["category"] == "dorm_bullying" for h in hits_dorm)
+        hits_call = detector.scan("咱们统一口径，赶紧把账本烧掉账本", enable_pinyin=True)
+        assert any(h["category"] == "collusion" for h in hits_call)
+        hits_fam = detector.scan("法院查封了房子，我要离婚", enable_pinyin=True)
+        assert any(h["category"] == "family_crisis" for h in hits_fam)
+    finally:
+        store.close()
+
+
+def test_realtime_long_context_patrol_and_silence_jev_skip(tmp_path: Path):
+    """Verify silent windows skip GPU Jev and 90s rolling transcript triggers calm implicit threat patrol."""
+    from app.services.translation import TranslationService, reset_translation_service_for_tests
+
+    class _CountingJevClient:
+        is_configured = True
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def health(self):
+            return {"ready": True, "configured": True}
+
+        async def decide_pcm(self, **kwargs):
+            self.calls += 1
+            return {"model": "qwen-audio-3.1-jev-tiny", "elapsed_ms": 5.0, "results": {}}
+
+        async def aclose(self):
+            return None
+
+    class _VeiledCollusionLLM:
+        is_configured = True
+
+        def __init__(self) -> None:
+            self.prompts: list[str] = []
+
+        async def complete_json(self, *, system_prompt: str, user_prompt: str, max_tokens: int = 512):
+            self.prompts.append(user_prompt)
+            return {
+                "confirmed": True,
+                "is_false_positive": False,
+                "adjusted_risk_level": "high",
+                "adjusted_risk_score": 76.0,
+                "implicit_categories": ["collusion"],
+                "rationale": "90秒上下文显示隐晦交代销毁床底铁盒物证",
+            }
+
+        async def aclose(self):
+            return None
+
+    jev_client = _CountingJevClient()
+    llm_provider = _VeiledCollusionLLM()
+    mon = MonitorService(db_path=str(tmp_path / "mon_patrol.db"), storage_dir=str(tmp_path / "al_patrol"), seed_defaults=True)
+    reset_jev_service_for_tests(JevService(client=jev_client))
+    reset_translation_service_for_tests(TranslationService(provider=llm_provider))
+    try:
+        bridge = mon.create_realtime_bridge(
+            session_id="sess-patrol",
+            enable_keywords=True,
+            enable_jev=True,
+            enable_llm_review=True,
+            alert_threshold="medium",
+        )
+        # 1) Pure silence window skips GPU Jev call completely
+        silent_pcm = b"\x00" * (16000 * 2 * 2)
+        bridge.feed_audio(silent_pcm)
+        asyncio.run(bridge.evaluate_window(pcm_bytes=silent_pcm, trigger="periodic"))
+        assert jev_client.calls == 0
+
+        # 2) Calm keyword-free multi-turn veiled collusion (>=35 chars) triggers 90s long-context LLM patrol
+        active_pcm = (np.sin(2.0 * np.pi * 440.0 * np.linspace(0, 2.0, 32000, endpoint=False)) * 0.2 * 32767.0).astype("<i2").tobytes()
+        bridge.feed_audio(active_pcm)
+        bridge.scan_delta("老家院子南边床底那个铁盒子，你明天早点拿去河边处理掉。")
+        bridge.finalize_utterance()
+        bridge.feed_audio(active_pcm)
+        bridge.scan_delta("千万别让外面那帮人翻到里面的东西，记住了吗。")
+        _, excerpt, all_hits = bridge.finalize_utterance()
+        assert all_hits == []  # zero explicit keywords hit
+
+        events = asyncio.run(
+            bridge.evaluate_window(
+                pcm_bytes=active_pcm,
+                transcript_excerpt=excerpt,
+                extra_hits=all_hits,
+                trigger="utterance_end",
+            )
+        )
+        assert jev_client.calls == 1
+        assert len(llm_provider.prompts) == 1
+        assert "老家院子南边床底那个铁盒子" in llm_provider.prompts[0]
+        assert any(ev.get("type") == "risk_alert" for ev in events)
+    finally:
+        reset_jev_service_for_tests(None)
+        reset_translation_service_for_tests(None)
         mon.close()

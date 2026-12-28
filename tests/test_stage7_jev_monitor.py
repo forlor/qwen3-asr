@@ -438,7 +438,7 @@ def test_rest_jev_keywords_status_metrics_and_pipeline_offline_monitor(tmp_path:
             # 1) Jev presets & standalone decide
             r_presets = client.get("/v1/audio/jev/presets")
             assert r_presets.status_code == 200
-            assert len(r_presets.json()["presets"]) == 8
+            assert len(r_presets.json()["presets"]) == 9
 
             r_jev = client.post(
                 "/v1/audio/jev",

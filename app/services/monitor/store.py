@@ -80,6 +80,44 @@ class KeywordStore:
             ]
             return [row_to_keyword(r) for r in rows if r is not None]
 
+    def seed_missing(
+        self, items: list[dict[str, Any]], *, default_tenant: str = "default"
+    ) -> int:
+        """Idempotently insert missing default keywords without overwriting existing rules."""
+        now = time.time()
+        inserted = 0
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                for item in items:
+                    word = str(item.get("word", "")).strip()
+                    if not word:
+                        continue
+                    tenant = str(item.get("tenant") or default_tenant)
+                    cur = self._conn.execute(
+                        "INSERT OR IGNORE INTO monitor_keywords (keyword_id, word, category, severity, "
+                        "match_mode, enabled, tenant, description, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            str(item.get("keyword_id") or f"kw_{uuid.uuid4().hex[:12]}"),
+                            word,
+                            str(item.get("category") or "general"),
+                            str(item.get("severity") or "high"),
+                            str(item.get("match_mode") or "both"),
+                            1 if item.get("enabled", True) else 0,
+                            tenant,
+                            str(item.get("description") or ""),
+                            now,
+                            now,
+                        ),
+                    )
+                    inserted += int(cur.rowcount or 0)
+                self._conn.execute("COMMIT;")
+            except BaseException:
+                self._conn.execute("ROLLBACK;")
+                raise
+        return inserted
+
     def upsert(self, **kwargs: Any) -> KeywordRecord:
         word = str(kwargs.get("word", "")).strip()
         if not word:
@@ -367,6 +405,9 @@ class SQLiteMonitorStore:
 
     def bulk_upsert_keywords(self, items: list[dict[str, Any]], *, default_tenant: str = "default") -> list[KeywordRecord]:
         return self.keywords.bulk_upsert(items, default_tenant=default_tenant)
+
+    def seed_missing_keywords(self, items: list[dict[str, Any]], *, default_tenant: str = "default") -> int:
+        return self.keywords.seed_missing(items, default_tenant=default_tenant)
 
     def get_keyword(self, keyword_id: str) -> Optional[KeywordRecord]:
         return self.keywords.get(keyword_id)

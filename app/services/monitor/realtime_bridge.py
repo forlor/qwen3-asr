@@ -17,6 +17,72 @@ from .fusion import RISK_ORDER, evaluate_risk, review_with_llm, risk_level_meets
 logger = logging.getLogger(__name__)
 
 
+async def _run_realtime_jev(
+    *,
+    pcm_bytes: bytes,
+    sample_rate: int,
+    presets: list[str],
+    acoustic: dict[str, Any],
+    has_hits: bool,
+    strict_jev: bool,
+    session_id: str,
+) -> tuple[dict[str, Any], bool]:
+    """Run Jev on non-silent audio windows; skip pure silence to multiply concurrency."""
+    is_silent_idle = (
+        (not has_hits)
+        and float(acoustic.get("silence_ratio", 0.0)) >= 0.88
+        and float(acoustic.get("peak_db", 0.0)) < -35.0
+    )
+    if is_silent_idle or len(pcm_bytes) < sample_rate:
+        return {}, False
+    jev_service = get_jev_service()
+    if not jev_service.is_configured:
+        if strict_jev:
+            raise RuntimeError("Jev service is not configured but strict_jev=true")
+        return {}, True
+    try:
+        resp = await jev_service.decide_pcm(
+            pcm_bytes=pcm_bytes, sample_rate=sample_rate, presets=presets
+        )
+        return (resp.get("results") or {}), False
+    except Exception as exc:
+        if strict_jev:
+            raise
+        logger.warning("Realtime Jev degraded for session %s: %s", session_id, exc)
+        return {}, True
+
+
+class _RollingTranscriptBuffer:
+    """Bounded 90s transcript ring buffer supporting short-window & long-context queries."""
+
+    def __init__(self, max_age_sec: float = 90.0, maxlen: int = 240) -> None:
+        self._max_age_sec = max_age_sec
+        self._items: deque[tuple[float, str]] = deque(maxlen=maxlen)
+
+    def append(self, ts_sec: float, text: str) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        self._items.append((ts_sec, cleaned))
+        cutoff = ts_sec - self._max_age_sec
+        while self._items and self._items[0][0] < cutoff:
+            self._items.popleft()
+
+    def query(
+        self, start_sec: float, end_sec: float, current_utterance: str, *, long_context: bool = False
+    ) -> str:
+        lo = max(0.0, (end_sec - self._max_age_sec) if long_context else (start_sec - 2.0))
+        parts = [txt for ts, txt in self._items if lo <= ts <= end_sec + 1.0]
+        if current_utterance.strip():
+            parts.append(current_utterance.strip())
+        deduped: list[str] = []
+        for part in parts:
+            if not deduped or deduped[-1] != part:
+                deduped.append(part)
+        joined = " ".join(deduped)
+        return joined[-2000:] if long_context else joined[-600:]
+
+
 class RealtimeMonitorBridge:
     """Per-WebSocket monitor state: O(1) incremental keyword scan + rolling PCM16 Jev window."""
 
@@ -66,7 +132,9 @@ class RealtimeMonitorBridge:
         self._bytes_since_any_eval = 0
         self._total_audio_bytes = 0
         self._utterance_text = ""
-        self._recent_transcript: deque[tuple[float, str]] = deque(maxlen=120)
+        self._transcript_history = _RollingTranscriptBuffer()
+        self._chars_since_llm_review: int = 0
+        self._last_llm_review_ts: float = 0.0
         self._seen_hit_keys: set[tuple[str, str, int]] = set()
         self._utterance_hits: list[dict[str, Any]] = []
         self._last_alert_ts_by_key: dict[str, float] = {}
@@ -140,28 +208,13 @@ class RealtimeMonitorBridge:
             get_metrics().inc_monitor_keyword_hits(len(new_hits))
         return new_hits
 
-    def _append_recent_transcript(self, text: str) -> None:
-        cleaned = (text or "").strip()
-        if not cleaned:
-            return
-        now_sec = self.total_audio_sec
-        self._recent_transcript.append((now_sec, cleaned))
-        cutoff = now_sec - 18.0
-        while self._recent_transcript and self._recent_transcript[0][0] < cutoff:
-            self._recent_transcript.popleft()
-
-    def recent_transcript(self, start_sec: float, end_sec: float) -> str:
-        """Return rolling transcript spoken during [start_sec - 2s, end_sec] for Jev/LLM context."""
-        lo = max(0.0, start_sec - 2.0)
-        parts = [txt for ts, txt in self._recent_transcript if lo <= ts <= end_sec + 1.0]
-        if self._utterance_text.strip():
-            parts.append(self._utterance_text.strip())
-        # Preserve order without trivial adjacent duplicate
-        deduped: list[str] = []
-        for p in parts:
-            if not deduped or deduped[-1] != p:
-                deduped.append(p)
-        return " ".join(deduped)[-600:]
+    def recent_transcript(
+        self, start_sec: float, end_sec: float, *, long_context: bool = False
+    ) -> str:
+        """Return rolling transcript (short window or 90s long context for implicit threat review)."""
+        return self._transcript_history.query(
+            start_sec, end_sec, self._utterance_text, long_context=long_context
+        )
 
     def scan_delta(self, delta_text: str) -> list[dict[str, Any]]:
         """Incrementally scan streaming ASR delta text in strict O(1) time per chunk."""
@@ -185,7 +238,8 @@ class RealtimeMonitorBridge:
             if self.enable_keywords:
                 new_hits = self._scan_tail(0)
         excerpt = self._utterance_text
-        self._append_recent_transcript(excerpt)
+        self._transcript_history.append(self.total_audio_sec, excerpt)
+        self._chars_since_llm_review += len(excerpt.strip())
         all_hits = list(self._utterance_hits)
         self._utterance_text = ""
         self._seen_hit_keys.clear()
@@ -246,36 +300,47 @@ class RealtimeMonitorBridge:
 
         jev_results: dict[str, Any] = {}
         events: list[dict[str, Any]] = []
-        if self.enable_jev and len(pcm_bytes) >= self.sample_rate:
-            jev_service = get_jev_service()
-            if jev_service.is_configured:
-                try:
-                    resp = await jev_service.decide_pcm(
-                        pcm_bytes=pcm_bytes, sample_rate=self.sample_rate, presets=self.jev_presets
-                    )
-                    jev_results = resp.get("results") or {}
-                except Exception as exc:
-                    if self.strict_jev:
-                        raise
-                    self.jev_degraded = True
-                    logger.warning("Realtime Jev degraded for session %s: %s", self.session_id, exc)
-            else:
-                if self.strict_jev:
-                    raise RuntimeError("Jev service is not configured but strict_jev=true")
+        if self.enable_jev:
+            jev_results, degraded = await _run_realtime_jev(
+                pcm_bytes=pcm_bytes,
+                sample_rate=self.sample_rate,
+                presets=self.jev_presets,
+                acoustic=acoustic,
+                has_hits=bool(hits),
+                strict_jev=self.strict_jev,
+                session_id=self.session_id,
+            )
+            if degraded:
                 self.jev_degraded = True
 
         assessment = evaluate_risk(
             keyword_hits=hits, jev_results=jev_results, acoustic_features=acoustic, text=excerpt
         )
         llm_review: Optional[dict[str, Any]] = None
-        if self.enable_llm_review and risk_level_meets_threshold(assessment["risk_level"], "medium"):
-            assessment, llm_review = await review_with_llm(
-                text=excerpt,
-                keyword_hits=hits,
-                jev_results=jev_results,
-                acoustic_features=acoustic,
-                base_assessment=assessment,
+        if self.enable_llm_review:
+            now_mono = time.monotonic()
+            standard_review = risk_level_meets_threshold(assessment["risk_level"], "medium")
+            patrol_min_chars = 20 if trigger == "session_end" else 35
+            implicit_patrol = (
+                trigger in {"utterance_end", "session_end"}
+                and self._chars_since_llm_review >= patrol_min_chars
+                and (
+                    trigger == "session_end"
+                    or self._last_llm_review_ts == 0.0
+                    or (now_mono - self._last_llm_review_ts) >= 12.0
+                )
             )
+            if standard_review or implicit_patrol:
+                self._chars_since_llm_review = 0
+                self._last_llm_review_ts = now_mono
+                long_ctx = self.recent_transcript(start_sec, end_sec, long_context=True) or excerpt
+                assessment, llm_review = await review_with_llm(
+                    text=long_ctx,
+                    keyword_hits=hits,
+                    jev_results=jev_results,
+                    acoustic_features=acoustic,
+                    base_assessment=assessment,
+                )
 
         if jev_results or acoustic.get("anomalies"):
             events.append(

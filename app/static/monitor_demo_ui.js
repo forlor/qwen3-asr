@@ -87,6 +87,7 @@ export class MonitorDashboardUI {
       row.querySelector('.bar-fill').style.width = '0%';
       row.querySelector('.jev-val').textContent = '0%';
     }
+    if ($('mQual')) $('mQual').textContent = '-- / 5';
   }
 
   drawWave(data, isLive) {
@@ -199,6 +200,11 @@ export class MonitorDashboardUI {
     $('mPeak').textContent = ac.peak_db !== undefined ? `${ac.peak_db} dB` : '-- dB';
     $('mSpike').textContent = ac.loudness_spike_db !== undefined ? `+${ac.loudness_spike_db} dB` : '-- dB';
     $('mSil').textContent = ac.silence_ratio !== undefined ? `${Math.round(ac.silence_ratio * 100)}%` : '--%';
+    if ($('mQual')) {
+      $('mQual').textContent = jr.audio_quality?.score !== undefined
+        ? `${Number(jr.audio_quality.score).toFixed(1)} / 5`
+        : '-- / 5';
+    }
     const anoms = (ac.anomalies || []).map((a) => ANOMALY_CN[a] || a);
     if (ac.low_clarity_audio) anoms.push('低清晰度抗误报已启用');
     $('mAnom').textContent = anoms.length ? anoms.join('、') : '无';

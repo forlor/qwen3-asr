@@ -11,6 +11,7 @@ from collections import deque
 import numpy as np
 import torch
 
+from app.utils.diarization_audio import level_audio_for_diarization
 from app.utils.speaker_diarizer import SpeakerDiarizer, get_speaker_diarizer
 
 from .protocol import MAX_SECONDS, SAMPLE_RATE
@@ -37,9 +38,9 @@ class SpeakerStream:
         self.offset = 0  # Absolute sample of self.audio[0].
         self.samples = 0
         self.frames = 0
-        # Rolling window of speaker activity frames; trimmed as utterances are labelled
-        # so multi-hour live streams keep constant bounded memory.
-        self._activity = np.empty((0, SpeakerDiarizer.MAX_SPEAKERS), dtype=bool)
+        # Rolling window of speaker sigmoid probabilities (float16) so quiet/far-field
+        # speakers below the hard 0.5 cutoff can still be recovered per utterance.
+        self._activity = np.empty((0, SpeakerDiarizer.MAX_SPEAKERS), dtype=np.float16)
         self._activity_start_frame = 0
         self.cache = None
         self.ended = False
@@ -114,8 +115,9 @@ class SpeakerStream:
         return (chunk if last else chunk[:size]).copy(), first, last
 
     def _infer(self, audio, first, last):
+        leveled = level_audio_for_diarization(audio, SAMPLE_RATE)
         inputs = self.processor(
-            audio,
+            leveled,
             sampling_rate=SAMPLE_RATE,
             is_streaming=True,
             is_first_audio_chunk=first,
@@ -123,18 +125,18 @@ class SpeakerStream:
         ).to(self.model.device, dtype=self.model.dtype)
         with torch.inference_mode():
             output = self.model(**inputs, speaker_cache=self.cache)
-            active = (output.logits[0].sigmoid() > 0.5).cpu().numpy()
-        return active, output.speaker_cache
+            probs = output.logits[0].sigmoid().to(torch.float16).cpu().numpy()
+        return probs, output.speaker_cache
 
-    def _accept(self, active, last) -> None:
-        active_bool = np.asarray(active, dtype=bool)
-        if len(active_bool):
+    def _accept(self, probs, last) -> None:
+        probs_f16 = np.asarray(probs, dtype=np.float16)
+        if len(probs_f16):
             self._activity = (
-                np.concatenate([self._activity, active_bool], axis=0)
+                np.concatenate([self._activity, probs_f16], axis=0)
                 if len(self._activity)
-                else active_bool
+                else probs_f16
             )
-            self.frames += len(active_bool)
+            self.frames += len(probs_f16)
         self.finished = last
         keep = self.processor.audio_chunk_start(self.frames)
         if keep > self.offset:
@@ -146,10 +148,21 @@ class SpeakerStream:
             return None
         rel_start = max(0, start // FRAME_SAMPLES - self._activity_start_frame)
         rel_end = max(rel_start, end // FRAME_SAMPLES - self._activity_start_frame)
-        counts = self._activity[rel_start:rel_end].sum(axis=0)
-        if not counts.any():
+        win = self._activity[rel_start:rel_end]
+        if len(win) == 0:
             return None
-        # ponytail: one dominant speaker per utterance; a turn change without a
-        # pause stays with the longer speaker until R2T2 can split at speaker changes.
-        column = int(counts.argmax())
+        confident = (win >= 0.5).sum(axis=0)
+        if confident.any() and int(confident.max()) >= max(1, int(len(win) * 0.05)):
+            column = int(confident.argmax())
+            return self.labels.setdefault(column, f"说话人{len(self.labels) + 1}")
+        # Soft-speaker recovery: ASR already confirmed speech in [start, end], so recover
+        # a distinct quiet/far-field speaker even when sigmoid stayed in [0.20, 0.50).
+        win_f32 = win.astype(np.float32)
+        top1 = win_f32.max(axis=1)
+        top2 = np.partition(win_f32, -2, axis=1)[:, -2]
+        valid = (top1 >= 0.20) & ((top1 - top2) >= 0.08)
+        min_soft_frames = max(1, min(3, len(win)), int(len(win) * 0.10))
+        if int(valid.sum()) < min_soft_frames:
+            return None
+        column = int(win_f32[valid].sum(axis=0).argmax())
         return self.labels.setdefault(column, f"说话人{len(self.labels) + 1}")

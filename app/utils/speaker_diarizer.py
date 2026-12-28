@@ -13,6 +13,10 @@ import torch
 from ..core.config import settings
 from ..core.device import apply_pytorch_vram_budget, detect_device
 from ..core.exceptions import DefaultServerErrorException
+from .diarization_audio import (
+    level_audio_for_diarization,
+    supplement_soft_speaker_segments,
+)
 
 if TYPE_CHECKING:
     from transformers import (
@@ -131,7 +135,8 @@ class SpeakerDiarizer:
                 self.warmup()
                 model, processor = self._model, self._processor
                 assert model is not None and processor is not None
-                inputs = processor(audio, sampling_rate=sample_rate).to(
+                leveled_audio = level_audio_for_diarization(audio, sample_rate)
+                inputs = processor(leveled_audio, sampling_rate=sample_rate).to(
                     model.device, dtype=model.dtype
                 )
                 # No cache argument: native offline forward creates recording-local
@@ -160,6 +165,9 @@ class SpeakerDiarizer:
                         .cpu()
                         .numpy()
                     )
+                raw_segments = supplement_soft_speaker_segments(
+                    raw_segments, probabilities, self._frame_seconds, duration
+                )
                 return self._make_result(raw_segments, probabilities, duration)
         except Exception as exc:
             logger.exception("Nemotron diarization failed")

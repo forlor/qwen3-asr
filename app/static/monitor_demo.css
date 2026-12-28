@@ -188,7 +188,7 @@ mark.kw-hit { background: rgba(239,68,68,.35); color: #fff; padding: 1px 4px; bo
 .bar-fill.hot { background: var(--crit); }
 .jev-val { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); font-weight: 600; }
 
-.acoustic-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin-top: 4px; }
+.acoustic-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; margin-top: 4px; }
 @media (max-width: 680px) { .acoustic-grid { grid-template-columns: repeat(2, 1fr); } }
 .metric { background: #0c1424; border: 1px solid var(--border); border-radius: 8px; padding: 7px 8px; display: flex; flex-direction: column; gap: 3px; }
 .metric span { font-size: 11px; color: var(--muted); }

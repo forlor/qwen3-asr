@@ -6,9 +6,17 @@ import logging
 import threading
 from typing import Any, Optional
 
+from .seed_keywords import DEFAULT_SEED_KEYWORDS
 from .store import KeywordRecord, SQLiteMonitorStore
 
 logger = logging.getLogger(__name__)
+
+__all__ = [
+    "DEFAULT_SEED_KEYWORDS",
+    "KeywordDetector",
+    "text_to_pinyin_tokens",
+    "word_to_pinyin_tuple",
+]
 
 try:
     import ahocorasick  # type: ignore[import-not-found]
@@ -22,56 +30,6 @@ except Exception:
     _PinyinStyle = None
     _lazy_pinyin = None
 
-
-# Domain-seeded sensitive keyword groups for talk/interview & correctional monitoring.
-DEFAULT_SEED_KEYWORDS: list[dict[str, Any]] = [
-    # 1. 自伤自杀高危风险
-    *[
-        {"word": w, "category": "self_harm", "severity": "critical", "match_mode": "both", "description": "自伤/自杀倾向高危词"}
-        for w in [
-            "自杀", "轻生", "割腕", "上吊", "吞钉", "吞异物", "撞墙",
-            "不想活", "跳楼", "自残", "咬舌", "寻短见",
-        ]
-    ],
-    # 2. 暴力脱逃突发安全风险
-    *[
-        {"word": w, "category": "violence_escape", "severity": "critical", "match_mode": "both", "description": "暴力/袭警/脱逃高危词"}
-        for w in [
-            "越狱", "逃跑", "暴动", "袭警", "抢枪", "劫持",
-            "杀了他", "砍死", "弄死", "报复", "炸掉", "放火",
-        ]
-    ],
-    # 3. 违禁品夹带
-    *[
-        {"word": w, "category": "contraband", "severity": "high", "match_mode": "both", "description": "违禁品/毒品/通讯设备夹带词"}
-        for w in [
-            "毒品", "冰毒", "海洛因", "藏手机", "偷带", "夹带",
-            "违禁品", "刀片", "尖锐物", "传纸条",
-        ]
-    ],
-    # 4. 串供翻供/违规贿赂
-    *[
-        {"word": w, "category": "collusion", "severity": "high", "match_mode": "both", "description": "串供/翻供/违规传递信息"}
-        for w in [
-            "串供", "翻供", "统一口径", "别承认", "替我顶",
-            "找关系", "塞钱", "贿赂", "帮我带话", "通风报信",
-        ]
-    ],
-    # 5. 投诉敲诈/霸凌冲突
-    *[
-        {"word": w, "category": "complaint_extortion", "severity": "medium", "match_mode": "both", "description": "敲诈勒索/霸凌/异常投诉"}
-        for w in [
-            "敲诈", "勒索", "保护费", "欺负我", "威胁我", "挨打", "被打",
-        ]
-    ],
-    # 6. 辱骂威胁
-    *[
-        {"word": w, "category": "abuse_insult", "severity": "medium", "match_mode": "exact", "description": "辱骂/言语攻击"}
-        for w in [
-            "去死", "王八蛋", "揍你", "打死你", "混蛋",
-        ]
-    ],
-]
 
 # Built-in fallback pinyin table when pypinyin is not installed locally (e.g. minimal dev envs).
 _FALLBACK_PINYIN: dict[str, str] = {
@@ -183,8 +141,8 @@ class KeywordDetector:
         self._max_word_chars: int = 8
 
         if self._store is not None:
-            if seed_defaults and self._store.count_keywords(enabled_only=False) == 0:
-                self._store.bulk_upsert_keywords(DEFAULT_SEED_KEYWORDS)
+            if seed_defaults:
+                self._store.seed_missing_keywords(DEFAULT_SEED_KEYWORDS)
             self.reload()
 
     def reload(self, records: Optional[list[KeywordRecord]] = None) -> int:

@@ -43,6 +43,16 @@ JEV_PRESETS: dict[str, JevTaskSpec] = {
         description="哭泣抽泣、尖叫、痛苦呻吟或紧急呼救判定",
         category="distress",
     ),
+    "verbal_aggression": JevTaskSpec(
+        id="verbal_aggression",
+        task="noul",
+        question=(
+            "Does this audio contain verbal abuse, cursing, profanity, "
+            "hostile intimidation, or aggressive threatening tone toward someone?"
+        ),
+        description="辱骂脏话、恶狠恐吓、挑衅或敌意攻击语气判定",
+        category="abuse_insult",
+    ),
     "abnormal_sound": JevTaskSpec(
         id="abnormal_sound",
         task="noul",
@@ -119,6 +129,7 @@ JEV_PRESETS: dict[str, JevTaskSpec] = {
 DEFAULT_MONITOR_PRESETS: list[str] = [
     "conflict_shout",
     "distress_cry",
+    "verbal_aggression",
     "abnormal_sound",
     "whisper_covert",
     "tamper_masking",
@@ -129,10 +140,12 @@ DEFAULT_MONITOR_PRESETS: list[str] = [
 DEFAULT_REALTIME_PRESETS: list[str] = [
     "conflict_shout",
     "distress_cry",
+    "verbal_aggression",
     "abnormal_sound",
     "whisper_covert",
     "tamper_masking",
     "emotion_state",
+    "audio_quality",
 ]
 
 
