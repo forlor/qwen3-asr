@@ -26,6 +26,7 @@ from .voices import router as voices_router
 from .pipeline import router as pipeline_router
 from .jev import router as jev_router
 from .monitor import router as monitor_router
+from .demo import router as demo_router
 
 api_router = APIRouter()
 
@@ -55,6 +56,9 @@ api_router.include_router(jev_router)
 
 # 智能语音监测与风险研判 API
 api_router.include_router(monitor_router)
+
+# 实时语音监测与风险研判可视化 Demo 页面
+api_router.include_router(demo_router)
 
 
 def _safe_job_stats() -> dict[str, int]:

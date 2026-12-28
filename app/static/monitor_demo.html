@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>智能语音实时监测与风险研判台 · AsrServe</title>
+  <link rel="stylesheet" href="./monitor-demo/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" id="connDot"></span>
+      <div>
+        <h1>智能语音实时监测与风险研判台</h1>
+        <p class="subtitle">采集 — 实时转写 — 敏感词/同音甄别 — Qwen-Audio-Jev 声学研判 — 预警闭环联动</p>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <div class="status-pills" id="statusPills">
+        <span class="pill" id="pillAsr">ASR: 检测中</span>
+        <span class="pill" id="pillJev">Jev: 检测中</span>
+        <span class="pill" id="pillLlm">LLM复核: 检测中</span>
+        <span class="pill" id="pillKw">词库: --</span>
+      </div>
+      <nav class="nav-links">
+        <a href="./realtime" target="_blank">纯实时转写</a>
+        <a href="./docs" target="_blank">API文档</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- 左栏：采集控制 + 实时转写与敏感词高亮 -->
+    <section class="panel left-panel">
+      <div class="tabs" role="tablist">
+        <button class="tab active" id="tabFile" type="button" data-mode="file">🎵 录音模拟实时播放</button>
+        <button class="tab" id="tabMic" type="button" data-mode="mic">🎙️ 麦克风实时说话</button>
+      </div>
+
+      <!-- 模式 A：录音文件模拟实时播放 -->
+      <div class="mode-box" id="fileModeBox">
+        <label class="dropzone" id="dropzone" for="audioFile">
+          <input id="audioFile" type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.flac,.webm">
+          <span class="drop-title" id="fileLabel">点击选择或拖拽任意录音文件（WAV / MP3 / M4A / FLAC）</span>
+          <span class="drop-hint">浏览器将边播放声音、边按 16kHz PCM 实时切片推流至服务端研判</span>
+        </label>
+
+        <div class="quick-samples">
+          <span class="quick-label">或一键生成演示音：</span>
+          <button type="button" class="btn-chip danger" id="btnGenRisk">🔥 高危冲突+自伤越狱</button>
+          <button type="button" class="btn-chip warn" id="btnGenPolicy">📢 民警政策宣讲(测去误报)</button>
+          <button type="button" class="btn-chip safe" id="btnGenCalm">✅ 正常平稳谈话</button>
+        </div>
+
+        <div class="playback-bar">
+          <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+          <div class="playback-meta">
+            <span id="playbackTime">00:00 / 00:00</span>
+            <div class="playback-opts">
+              <label class="inline-opt">倍速
+                <select id="speedSelect">
+                  <option value="1" selected>1.0x (原速)</option>
+                  <option value="1.5">1.5x</option>
+                  <option value="2">2.0x</option>
+                </select>
+              </label>
+              <label class="inline-opt"><input type="checkbox" id="muteToggle"> 静音播放</label>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 模式 B：麦克风实时说话 -->
+      <div class="mode-box hidden" id="micModeBox">
+        <div class="mic-notice hidden" id="micInsecureNotice">
+          <strong>当前为局域网 HTTP 页面，浏览器默认限制麦克风权限：</strong>
+          如需使用本机麦克风，请在 Chrome/Edge 地址栏打开
+          <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code>，
+          加入当前地址后重启浏览器；或直接使用上方<strong>「录音模拟实时播放」</strong>（无需 HTTPS）。
+        </div>
+        <p class="mic-hint">开启麦克风后直接说话，系统以 160ms 帧实时推流并同步执行敏感词、Jev 声学与大模型研判。</p>
+      </div>
+
+      <!-- 实时音量波形条 + 控制按钮 -->
+      <div class="meter-row">
+        <canvas id="waveCanvas" width="520" height="44"></canvas>
+        <div class="actions">
+          <button type="button" class="btn primary" id="btnStart">开始实时监测</button>
+          <button type="button" class="btn secondary" id="btnStop" disabled>停止</button>
+          <button type="button" class="btn ghost" id="btnClear">清空</button>
+        </div>
+      </div>
+
+      <!-- 监测开关参数 -->
+      <details class="config-drawer" open>
+        <summary>监测与研判参数配置</summary>
+        <div class="config-grid">
+          <label class="chk"><input type="checkbox" id="cfgJev" checked> 开启 Jev 声学研判</label>
+          <label class="chk"><input type="checkbox" id="cfgPinyin" checked> 同音模糊词匹配</label>
+          <label class="chk"><input type="checkbox" id="cfgLlm" checked> 大模型语境复核去误报</label>
+          <label class="field">Jev 滑窗周期
+            <select id="cfgInterval">
+              <option value="2">每 2 秒</option>
+              <option value="3" selected>每 3 秒</option>
+              <option value="4">每 4 秒</option>
+              <option value="6">每 6 秒</option>
+            </select>
+          </label>
+          <label class="field">预警触发阈值
+            <select id="cfgThreshold">
+              <option value="low">Low (低及以上)</option>
+              <option value="medium" selected>Medium (中及以上)</option>
+              <option value="high">High (高及以上)</option>
+              <option value="critical">Critical (仅极高)</option>
+            </select>
+          </label>
+          <label class="field">API Key（可选）
+            <input id="cfgApiKey" type="password" autocomplete="off" placeholder="未开启鉴权留空">
+          </label>
+        </div>
+      </details>
+
+      <div class="status-line" id="statusLine">就绪 · 请选择录音文件、生成演示音，或切换到麦克风模式开始实时监测</div>
+
+      <!-- 实时转写流 + 敏感词即时命中 -->
+      <div class="section-head">
+        <h2>实时语音转写流</h2>
+        <span class="badge" id="hitCountBadge">命中敏感词: 0</span>
+      </div>
+      <div class="hit-pills" id="hitPills"></div>
+      <div class="transcript-box" id="transcriptBox" aria-live="polite">
+        <div class="placeholder">实时识别文本将按发言逐句呈现，命中敏感词会即时标红高亮…</div>
+      </div>
+
+      <!-- 快速热加敏感词 -->
+      <div class="quick-kw-bar">
+        <input id="newKwWord" type="text" placeholder="测试热加载：输入自定义敏感词（如：秘密接头）">
+        <select id="newKwSeverity">
+          <option value="high">高危 (high)</option>
+          <option value="critical">极高 (critical)</option>
+          <option value="medium">中危 (medium)</option>
+        </select>
+        <button type="button" class="btn secondary small" id="btnAddKw">+ 热添加词库</button>
+      </div>
+    </section>
+
+    <!-- 右栏：实时风险仪表盘 + Jev 多维声学研判 + 预警联动闭环 -->
+    <section class="panel right-panel">
+      <div class="risk-banner level-none" id="riskBanner">
+        <div class="risk-main">
+          <div class="risk-tag">当前实时风险判定</div>
+          <div class="risk-level-row">
+            <span class="risk-level-text" id="riskLevelText">NONE · 正常</span>
+            <span class="risk-score-num" id="riskScoreNum">0.0</span>
+          </div>
+          <div class="risk-meta" id="riskMeta">等待音频流输入…</div>
+        </div>
+        <div class="emotion-card">
+          <span class="emotion-label">Jev 主导情绪</span>
+          <span class="emotion-value" id="emotionValue">calm · 平静</span>
+        </div>
+      </div>
+
+      <!-- Jev 声学维度实时概率 -->
+      <div class="card">
+        <div class="section-head">
+          <h2>Qwen-Audio-Jev 实时声学维度</h2>
+          <span class="muted" id="jevWindowMeta">尚未触发滑窗</span>
+        </div>
+        <div class="jev-bars" id="jevBars">
+          <div class="jev-row" data-key="conflict_shout"><span class="jev-name">激烈争吵 / 吼叫</span><div class="bar-bg"><div class="bar-fill"></div></div><span class="jev-val">0%</span></div>
+          <div class="jev-row" data-key="distress_cry"><span class="jev-name">哭泣 / 尖叫 / 呼救</span><div class="bar-bg"><div class="bar-fill"></div></div><span class="jev-val">0%</span></div>
+          <div class="jev-row" data-key="abnormal_sound"><span class="jev-name">拍桌 / 撞击 / 异响</span><div class="bar-bg"><div class="bar-fill"></div></div><span class="jev-val">0%</span></div>
+          <div class="jev-row" data-key="whisper_covert"><span class="jev-name">刻意耳语 / 密谋</span><div class="bar-bg"><div class="bar-fill"></div></div><span class="jev-val">0%</span></div>
+          <div class="jev-row" data-key="tamper_masking"><span class="jev-name">吹麦 / 遮挡干扰</span><div class="bar-bg"><div class="bar-fill"></div></div><span class="jev-val">0%</span></div>
+        </div>
+        <div class="acoustic-grid" id="acousticGrid">
+          <div class="metric"><span>平均音量</span><strong id="mRms">-- dB</strong></div>
+          <div class="metric"><span>峰值音量</span><strong id="mPeak">-- dB</strong></div>
+          <div class="metric"><span>音量骤升</span><strong id="mSpike">-- dB</strong></div>
+          <div class="metric"><span>静默占比</span><strong id="mSil">--%</strong></div>
+          <div class="metric"><span>声学异常</span><strong id="mAnom">无</strong></div>
+        </div>
+      </div>
+
+      <!-- 实时预警与证据闭环时间轴 -->
+      <div class="card alerts-card">
+        <div class="section-head">
+          <h2>实时风险预警与证据闭环</h2>
+          <span class="badge danger" id="alertCountBadge">预警: 0</span>
+        </div>
+        <div class="alerts-list" id="alertsList">
+          <div class="placeholder">当实时音频触发敏感词、声学异常或高风险情绪时，将在此即时弹出预警卡片，支持在线回放证据 WAV 与一键处置。</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="./monitor-demo/app.js"></script>
+</body>
+</html>

@@ -48,6 +48,7 @@ def test_ast_no_god_classes_or_god_functions():
         *sorted(Path("app/services/monitor").glob("*.py")),
         Path("app/services/realtime/gateway.py"),
         Path("app/services/realtime/sidecars.py"),
+        Path("app/api/v1/demo.py"),
     ]
     max_file_lines = 450
     max_class_lines = 300
@@ -394,3 +395,46 @@ def test_jev_engine_disables_hub_kernels_for_offline_mode():
     src = Path("app/services/jev/engine.py").read_text(encoding="utf-8")
     assert "use_kernels=False" in src
     assert "local_files_only=True" in src
+
+
+def test_monitor_demo_routes_offline_and_xss_hygiene():
+    """Verify /monitor-demo static routes, air-gapped offline compliance, and zero innerHTML."""
+    from fastapi import FastAPI
+    from app.api.v1.demo import router as demo_router
+
+    app = FastAPI()
+    app.include_router(demo_router)
+    with TestClient(app) as client:
+        r_html = client.get("/monitor-demo")
+        assert r_html.status_code == 200
+        assert "text/html" in r_html.headers["content-type"]
+        assert "智能语音实时监测与风险研判台" in r_html.text
+
+        r_slash = client.get("/monitor-demo/", follow_redirects=False)
+        assert r_slash.status_code == 307
+        assert r_slash.headers["location"] == "../monitor-demo"
+
+        for route, ctype in [
+            ("/monitor-demo/app.css", "text/css"),
+            ("/monitor-demo/audio-streamer.js", "text/javascript"),
+            ("/monitor-demo/ui.js", "text/javascript"),
+            ("/monitor-demo/app.js", "text/javascript"),
+        ]:
+            resp = client.get(route)
+            assert resp.status_code == 200
+            assert ctype in resp.headers["content-type"]
+
+    forbidden_external = ("https://cdn", "http://cdn", "fonts.googleapis.com", "unpkg.com", "jsdelivr.net")
+    for rel in (
+        "app/static/monitor_demo.html",
+        "app/static/monitor_demo.css",
+        "app/static/monitor_audio_streamer.js",
+        "app/static/monitor_demo_ui.js",
+        "app/static/monitor_demo.js",
+    ):
+        text = Path(rel).read_text(encoding="utf-8")
+        assert len(text.splitlines()) <= 450, f"{rel} exceeds 450 lines"
+        for host in forbidden_external:
+            assert host not in text, f"External CDN {host} found in {rel}"
+        if rel.endswith(".js"):
+            assert "innerHTML" not in text, f"innerHTML forbidden in {rel}"
