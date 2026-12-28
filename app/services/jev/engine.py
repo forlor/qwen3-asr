@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional
 
@@ -17,7 +18,36 @@ from .protocol import _build_official_request, _normalize_jev_output
 
 logger = logging.getLogger("jev-engine")
 
-__all__ = ["JevEngine", "_build_official_request", "_normalize_jev_output"]
+__all__ = ["JevEngine", "_build_official_request", "_normalize_jev_output", "_remove_dc_and_mains_hum"]
+
+
+@lru_cache(maxsize=8)
+def _hum_filter_sos(sample_rate: int) -> np.ndarray:
+    """2nd-order 55Hz high-pass + 50Hz mains-hum notch SOS filter (preserves >=80Hz vocals)."""
+    from scipy.signal import butter, iirnotch, tf2sos
+
+    nyq = 0.5 * float(sample_rate)
+    hpf_sos = butter(2, 55.0 / nyq, btype="highpass", output="sos")
+    b_notch, a_notch = iirnotch(50.0, 8.0, fs=float(sample_rate))
+    notch_sos = tf2sos(b_notch, a_notch)
+    return np.vstack([hpf_sos, notch_sos])
+
+
+def _remove_dc_and_mains_hum(waveform: np.ndarray, sample_rate: int = 16000) -> np.ndarray:
+    """Remove DC offset and 50Hz AC mains hum without thinning >=80Hz male vocal fundamentals."""
+    arr = np.asarray(waveform, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return arr
+    centered = arr - float(np.mean(arr))
+    if centered.size < 64 or sample_rate < 4000:
+        return np.clip(centered, -1.0, 1.0).astype(np.float32)
+    try:
+        from scipy.signal import sosfilt
+
+        filtered = sosfilt(_hum_filter_sos(int(sample_rate)), centered)
+        return np.clip(np.asarray(filtered, dtype=np.float32), -1.0, 1.0)
+    except Exception:
+        return np.clip(centered, -1.0, 1.0).astype(np.float32)
 
 
 def _load_mono_16k_float32(
@@ -162,6 +192,9 @@ class JevEngine:
             raise ValueError("Empty waveform for Jev inference")
 
         import torch
+
+        if os.getenv("JEV_HUM_FILTER_ENABLED", "true").strip().lower() not in {"0", "false", "no"}:
+            waveform_16k = _remove_dc_and_mains_hum(waveform_16k, sample_rate=16000)
 
         with self._lock, torch.inference_mode():
             wave_t = torch.from_numpy(np.ascontiguousarray(waveform_16k, dtype=np.float32))

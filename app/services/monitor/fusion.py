@@ -98,6 +98,19 @@ def _noul_prob(jev: dict[str, Any], key: str) -> float:
     return 0.7 if entry.get("label") == "yes" else 0.0
 
 
+def _is_loud_or_surge(
+    acoustic: dict[str, Any], rms_db: Optional[float], peak_db: Optional[float]
+) -> bool:
+    if rms_db is None or peak_db is None:
+        return False
+    if rms_db >= -15.0 and peak_db >= -2.0:
+        return True
+    delta = acoustic.get("relative_rms_delta_db")
+    return bool(
+        delta is not None and float(delta) >= 5.5 and rms_db >= -20.0 and peak_db >= -3.5
+    )
+
+
 def _score_jev_signals(
     jev: dict[str, Any],
     acoustic: dict[str, Any],
@@ -112,7 +125,7 @@ def _score_jev_signals(
     rms_db = float(acoustic["rms_db"]) if acoustic.get("rms_db") is not None else None
     peak_db = float(acoustic["peak_db"]) if acoustic.get("peak_db") is not None else None
     low_clarity = bool(acoustic.get("low_clarity_audio", False))
-    is_loud = rms_db is not None and peak_db is not None and rms_db >= -15.0 and peak_db >= -2.0
+    is_loud = _is_loud_or_surge(acoustic, rms_db, peak_db)
     # Damp uncorroborated Jev heads on low-SNR / 8kHz narrowband / near-far-field recordings
     trust = 0.42 if (low_clarity and not has_keywords and not is_loud) else 1.0
 

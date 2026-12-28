@@ -38,16 +38,41 @@ def _load_float32_mono(
     return np.clip(data.astype(np.float32), -1.0, 1.0), int(sr)
 
 
-def _compute_hf_energy_ratio(samples: np.ndarray, sr: int) -> float:
-    if sr < 8000 or samples.size < 512:
-        return 0.0
+def _compute_spectral_ratios(samples: np.ndarray, sr: int) -> tuple[float, float]:
+    """Return (hf_energy_ratio >=3.4kHz, lf_rumble_ratio 20..150Hz) in a single FFT pass."""
+    if sr <= 0 or samples.size < 512:
+        return 0.0, 0.0
     fft_slice = samples[: min(samples.size, sr * 8)]
+    fft_slice = fft_slice - float(np.mean(fft_slice))
     power = np.abs(np.fft.rfft(fft_slice)) ** 2
     freqs = np.fft.rfftfreq(fft_slice.size, d=1.0 / float(sr))
     total_power = float(np.sum(power))
     if total_power <= 1e-12:
-        return 0.0
-    return float(np.sum(power[freqs >= 3400.0]) / total_power)
+        return 0.0, 0.0
+    hf = float(np.sum(power[freqs >= 3400.0]) / total_power) if sr >= 8000 else 0.0
+    lf = float(np.sum(power[(freqs >= 20.0) & (freqs < 150.0)]) / total_power)
+    return hf, lf
+
+
+def _analyze_transient_impact(
+    samples: np.ndarray, sr: int, rms_db: float, peak_db: float
+) -> tuple[float, float, bool]:
+    """Detect sharp percussive impacts (table slams/banging) while ignoring silence-to-speech onset."""
+    crest_db = max(0.0, peak_db - rms_db)
+    frame_len = max(1, int(sr * 0.02))
+    num_frames = samples.size // frame_len
+    if num_frames < 2:
+        return crest_db, 0.0, False
+    trimmed = samples[: num_frames * frame_len].reshape(num_frames, frame_len)
+    frame_rms = np.sqrt(np.mean(trimmed * trimmed, axis=1))
+    frame20_db = 20.0 * np.log10(np.maximum(frame_rms, 1e-5))
+    # Floor frames at -35 dB so silence (-100 dB) -> speech onset (-20 dB) never triggers false impacts
+    floored = np.maximum(frame20_db, -35.0)
+    transient_attack_db = max(0.0, float(np.max(np.diff(floored))))
+    transient_impact_detected = bool(
+        peak_db >= -6.0 and transient_attack_db >= 14.0 and crest_db >= 15.5
+    )
+    return crest_db, transient_attack_db, transient_impact_detected
 
 
 def _analyze_frame_energy(samples: np.ndarray, sr: int, rms_db: float) -> dict[str, float]:
@@ -141,6 +166,11 @@ def extract_acoustic_features(
             "noise_floor_db": -90.0,
             "estimated_snr_db": 0.0,
             "hf_energy_ratio": 0.0,
+            "lf_rumble_ratio": 0.0,
+            "crest_db": 0.0,
+            "transient_attack_db": 0.0,
+            "transient_impact_detected": False,
+            "mic_blow_detected": False,
             "low_clarity_audio": False,
             "loudness_spike_db": 0.0,
             "clipping_ratio": 0.0,
@@ -159,7 +189,13 @@ def extract_acoustic_features(
     clipping_ratio = float(np.mean(abs_samples >= 0.98))
 
     energy = _analyze_frame_energy(samples, sr, rms_db)
-    hf_energy_ratio = _compute_hf_energy_ratio(samples, sr)
+    hf_energy_ratio, lf_rumble_ratio = _compute_spectral_ratios(samples, sr)
+    crest_db, transient_attack_db, transient_impact_detected = _analyze_transient_impact(
+        samples, sr, rms_db, peak_db
+    )
+    mic_blow_detected = bool(
+        duration_sec >= 0.5 and lf_rumble_ratio >= 0.38 and peak_db >= -14.0
+    )
     overlap_ratio, switch_rate = _analyze_dialogue_turns(segments, duration_sec)
 
     cleaned_text = _CLEAN_TEXT_RE.sub("", text or "")
@@ -200,6 +236,11 @@ def extract_acoustic_features(
         "noise_floor_db": round(energy["noise_floor_db"], 2),
         "estimated_snr_db": round(energy["estimated_snr_db"], 2),
         "hf_energy_ratio": round(hf_energy_ratio, 5),
+        "lf_rumble_ratio": round(lf_rumble_ratio, 5),
+        "crest_db": round(crest_db, 2),
+        "transient_attack_db": round(transient_attack_db, 2),
+        "transient_impact_detected": transient_impact_detected,
+        "mic_blow_detected": mic_blow_detected,
         "low_clarity_audio": low_clarity_audio,
         "loudness_spike_db": round(energy["loudness_spike_db"], 2),
         "clipping_ratio": round(clipping_ratio, 5),

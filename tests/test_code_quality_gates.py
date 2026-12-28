@@ -886,3 +886,167 @@ def test_dual_channel_smoother_scene_profiles_and_speaker_long_context(tmp_path:
     finally:
         reset_translation_service_for_tests(None)
         mon.close()
+
+
+def test_acoustic_physical_calibration_features_and_55hz_hum_filter():
+    """Verify objective transient impact, LF blow features, and 55Hz/50Hz hum removal."""
+    from app.services.jev.engine import _remove_dc_and_mains_hum
+    from app.services.monitor.acoustic import extract_acoustic_features
+
+    sr = 16000
+    # 1) Silence-to-speech onset (0.5s zeros -> 1.5s smooth 400Hz tone at -20 dB) must NOT trigger impact/blow
+    t_speech = np.linspace(0.0, 1.5, int(sr * 1.5), endpoint=False)
+    onset = np.concatenate([
+        np.zeros(int(sr * 0.5), dtype=np.float32),
+        (np.sin(2.0 * np.pi * 400.0 * t_speech) * 0.14).astype(np.float32),
+    ])
+    f_onset = extract_acoustic_features(onset, sr)
+    assert f_onset["transient_impact_detected"] is False
+    assert f_onset["mic_blow_detected"] is False
+
+    # 2) Sharp percussive table-slam impulse (15ms peak at 0.95 over -28 dB background)
+    t_2s = np.linspace(0.0, 2.0, sr * 2, endpoint=False)
+    slam = (np.sin(2.0 * np.pi * 400.0 * t_2s) * 0.05).astype(np.float32)
+    slam[int(sr * 1.0) : int(sr * 1.0) + int(sr * 0.015)] = 0.95
+    f_slam = extract_acoustic_features(slam, sr)
+    assert f_slam["crest_db"] >= 15.5
+    assert f_slam["transient_attack_db"] >= 14.0
+    assert f_slam["transient_impact_detected"] is True
+
+    # 3) Loud 80Hz mic-blow rumble (amp 0.35 -> peak ~ -9.1 dB >= -14 dB)
+    blow = (np.sin(2.0 * np.pi * 80.0 * t_2s) * 0.35).astype(np.float32)
+    f_blow = extract_acoustic_features(blow, sr)
+    assert f_blow["lf_rumble_ratio"] >= 0.38
+    assert f_blow["mic_blow_detected"] is True
+
+    # 4) Quiet 50Hz electrical hum (amp 0.05 -> peak ~ -26 dB < -14 dB) must NOT trigger blow
+    quiet_hum = (np.sin(2.0 * np.pi * 50.0 * t_2s) * 0.05).astype(np.float32)
+    f_hum = extract_acoustic_features(quiet_hum, sr)
+    assert f_hum["mic_blow_detected"] is False
+
+    # 5) 55Hz HPF + 50Hz notch strips DC + 50Hz (>15 dB drop) while keeping >=100Hz vocals (<1 dB loss)
+    dc_hum = (0.25 + 0.30 * np.sin(2.0 * np.pi * 50.0 * t_2s)).astype(np.float32)
+    filtered_hum = _remove_dc_and_mains_hum(dc_hum, sr)
+    settle = int(sr * 0.2)
+    in_rms = float(np.sqrt(np.mean(dc_hum[settle:] ** 2)))
+    out_rms = float(np.sqrt(np.mean(filtered_hum[settle:] ** 2)))
+    assert 20.0 * np.log10(in_rms / max(out_rms, 1e-6)) > 15.0
+
+    for freq, max_loss_db in ((400.0, 0.5), (100.0, 1.0)):
+        sig = (0.30 * np.sin(2.0 * np.pi * freq * t_2s)).astype(np.float32)
+        out = _remove_dc_and_mains_hum(sig, sr)
+        loss_db = 20.0 * np.log10(
+            float(np.sqrt(np.mean(sig[settle:] ** 2)))
+            / max(float(np.sqrt(np.mean(out[settle:] ** 2))), 1e-6)
+        )
+        assert loss_db < max_loss_db, f"{freq}Hz loss {loss_db:.2f} dB >= {max_loss_db}"
+
+
+def test_session_adaptive_baseline_and_per_dimension_physical_calibration():
+    """Verify session rolling loudness baseline and per-dimension physical cross-calibration."""
+    from app.services.monitor.smoothing import RealtimeAcousticSmoother
+
+    # 1) Naturally loud near-field calm speaker (-15.5 dB steady) does NOT false-trigger shouting
+    sm_loud = RealtimeAcousticSmoother()
+    for _ in range(3):
+        sm_loud.apply(
+            {
+                "conflict_shout": {"id": "conflict_shout", "task": "noul", "label": "yes", "yes_prob": 0.10},
+                "emotion_state": {"id": "emotion_state", "task": "choice", "label": "calm", "confidence": 0.85},
+            },
+            acoustic={"rms_db": -15.5, "peak_db": -2.5, "silence_ratio": 0.1},
+            has_keywords=False,
+        )
+    ac_steady = {"rms_db": -15.3, "peak_db": -2.4, "silence_ratio": 0.1}
+    res_steady = sm_loud.apply(
+        {
+            "conflict_shout": {"id": "conflict_shout", "task": "noul", "label": "yes", "yes_prob": 0.85},
+            "emotion_state": {"id": "emotion_state", "task": "choice", "label": "calm", "confidence": 0.85},
+        },
+        acoustic=ac_steady,
+        has_keywords=False,
+    )
+    assert ac_steady["session_baseline_rms_db"] == pytest.approx(-15.5, abs=0.1)
+    assert res_steady["conflict_shout"]["fast_path"] is False
+    assert res_steady["conflict_shout"]["yes_prob"] < 0.55
+
+    # 2) Normal speaker (-24 dB) who suddenly shouts (+7.5 dB surge to -16.5 dB, angry) triggers fast-path
+    sm = RealtimeAcousticSmoother()
+    for _ in range(3):
+        sm.apply(
+            {
+                "conflict_shout": {"id": "conflict_shout", "task": "noul", "label": "yes", "yes_prob": 0.10},
+                "whisper_covert": {"id": "whisper_covert", "task": "noul", "label": "yes", "yes_prob": 0.10},
+                "emotion_state": {"id": "emotion_state", "task": "choice", "label": "calm", "confidence": 0.85},
+            },
+            acoustic={"rms_db": -24.0, "peak_db": -8.0, "silence_ratio": 0.15},
+            has_keywords=False,
+        )
+
+    ac_surge = {"rms_db": -16.5, "peak_db": -1.5, "silence_ratio": 0.1}
+    res_surge = sm.apply(
+        {
+            "conflict_shout": {"id": "conflict_shout", "task": "noul", "label": "yes", "yes_prob": 0.92},
+            "emotion_state": {"id": "emotion_state", "task": "choice", "label": "angry", "confidence": 0.90},
+        },
+        acoustic=ac_surge,
+        has_keywords=False,
+    )
+    assert ac_surge["relative_rms_delta_db"] == pytest.approx(7.5, abs=0.1)
+    assert res_surge["conflict_shout"]["fast_path"] is True
+    assert res_surge["conflict_shout"]["yes_prob"] == pytest.approx(0.92)
+
+    # 3) Whisper: steady -24 dB far-field talk is damped, whereas sudden -8 dB drop triggers fast-path
+    res_far = sm.apply(
+        {
+            "whisper_covert": {"id": "whisper_covert", "task": "noul", "label": "yes", "yes_prob": 0.82},
+            "emotion_state": {"id": "emotion_state", "task": "choice", "label": "calm", "confidence": 0.70},
+        },
+        acoustic={"rms_db": -24.0, "peak_db": -8.0, "silence_ratio": 0.15},
+        has_keywords=False,
+    )
+    assert res_far["whisper_covert"]["fast_path"] is False
+    assert res_far["whisper_covert"]["yes_prob"] < 0.55
+
+    res_whisp = sm.apply(
+        {
+            "whisper_covert": {"id": "whisper_covert", "task": "noul", "label": "yes", "yes_prob": 0.90},
+            "emotion_state": {"id": "emotion_state", "task": "choice", "label": "calm", "confidence": 0.70},
+        },
+        acoustic={"rms_db": -32.0, "peak_db": -16.0, "silence_ratio": 0.25},
+        has_keywords=False,
+    )
+    assert res_whisp["whisper_covert"]["fast_path"] is True
+    assert res_whisp["whisper_covert"]["yes_prob"] == pytest.approx(0.90)
+
+    # 4) Abnormal sound & tamper_masking physical cross-calibration
+    res_impact = sm.apply(
+        {"abnormal_sound": {"id": "abnormal_sound", "task": "noul", "label": "yes", "yes_prob": 0.80}},
+        acoustic={"rms_db": -22.0, "peak_db": -1.5, "transient_impact_detected": True},
+        has_keywords=False,
+    )
+    assert res_impact["abnormal_sound"]["fast_path"] is True
+    res_no_impact = sm.apply(
+        {"abnormal_sound": {"id": "abnormal_sound", "task": "noul", "label": "yes", "yes_prob": 0.78}},
+        acoustic={"rms_db": -24.0, "peak_db": -12.0, "transient_impact_detected": False},
+        has_keywords=False,
+    )
+    assert res_no_impact["abnormal_sound"]["fast_path"] is False
+    assert res_no_impact["abnormal_sound"]["calibrated_yes_prob"] < 0.50
+
+    res_blow = sm.apply(
+        {"tamper_masking": {"id": "tamper_masking", "task": "noul", "label": "yes", "yes_prob": 0.78}},
+        acoustic={"rms_db": -20.0, "peak_db": -6.0, "mic_blow_detected": True, "lf_rumble_ratio": 0.52},
+        has_keywords=False,
+    )
+    assert res_blow["tamper_masking"]["fast_path"] is True
+    res_no_blow = sm.apply(
+        {
+            "tamper_masking": {"id": "tamper_masking", "task": "noul", "label": "yes", "yes_prob": 0.76},
+            "audio_quality": {"id": "audio_quality", "task": "score", "score": 4.0},
+        },
+        acoustic={"rms_db": -24.0, "peak_db": -8.0, "mic_blow_detected": False, "lf_rumble_ratio": 0.12, "clipping_ratio": 0.0},
+        has_keywords=False,
+    )
+    assert res_no_blow["tamper_masking"]["fast_path"] is False
+    assert res_no_blow["tamper_masking"]["calibrated_yes_prob"] < 0.52

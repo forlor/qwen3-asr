@@ -214,7 +214,10 @@ export class MonitorDashboardUI {
       row.querySelector('.jev-val').textContent = `${pct}%`;
     }
     const ac = ev.acoustic_features || {};
-    $('mRms').textContent = ac.rms_db !== undefined ? `${ac.rms_db} dB` : '-- dB';
+    const rmsDelta = (ac.relative_rms_delta_db !== undefined && ac.relative_rms_delta_db !== null)
+      ? ` (${ac.relative_rms_delta_db >= 0 ? '+' : ''}${ac.relative_rms_delta_db})`
+      : '';
+    $('mRms').textContent = ac.rms_db !== undefined ? `${ac.rms_db} dB${rmsDelta}` : '-- dB';
     $('mPeak').textContent = ac.peak_db !== undefined ? `${ac.peak_db} dB` : '-- dB';
     $('mSpike').textContent = ac.loudness_spike_db !== undefined ? `+${ac.loudness_spike_db} dB` : '-- dB';
     $('mSil').textContent = ac.silence_ratio !== undefined ? `${Math.round(ac.silence_ratio * 100)}%` : '--%';
@@ -224,6 +227,8 @@ export class MonitorDashboardUI {
         : '-- / 5';
     }
     const anoms = (ac.anomalies || []).map((a) => ANOMALY_CN[a] || a);
+    if (ac.transient_impact_detected) anoms.push('撞击瞬态');
+    if (ac.mic_blow_detected) anoms.push('低频吹麦风噪');
     if (ac.low_clarity_audio) anoms.push('低清晰度抗误报已启用');
     $('mAnom').textContent = anoms.length ? anoms.join('、') : '无';
     this.updateRiskBanner(ev.risk_level, ev.risk_score, `最近研判窗口 ${ev.start_sec}s-${ev.end_sec}s`, jr.emotion_state?.label);
