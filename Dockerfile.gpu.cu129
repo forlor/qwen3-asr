@@ -141,6 +141,49 @@ ENV COSYVOICE_REPO_DIR=/opt/CosyVoice \
     TTS_PYTHON=/opt/venv-tts/bin/python \
     TTS_MODELSCOPE_CACHE=/opt/wetext-cache
 
+# 5) Lightweight monitoring dependency (pypinyin for homophone keyword matching) in main /opt/venv,
+#    placed after ASR & TTS layers so multi-GB build cache stays intact.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --python /opt/venv/bin/python "pypinyin==0.55.0"
+
+# 6) Isolated third virtualenv (/opt/venv-jev) for FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny subprocess.
+#    Requires transformers>=5.3.0 which conflicts with /opt/venv and /opt/venv-tts.
+ARG INSTALL_JEV=1
+ARG JEV_REPO=https://github.com/QwenAudio/Qwen-Audio-Jev.git
+RUN --mount=type=cache,target=/root/.cache/uv \
+    if [ "${INSTALL_JEV}" = "1" ]; then \
+        git clone --depth 1 "${JEV_REPO}" /opt/Qwen-Audio-Jev \
+        && uv venv /opt/venv-jev --python /usr/bin/python3 \
+        && uv pip install --python /opt/venv-jev/bin/python \
+            --index-strategy unsafe-best-match \
+            --extra-index-url https://download.pytorch.org/whl/cu129 \
+            "torch==2.13.0+cu129" \
+            "torchaudio==2.11.0+cu129" \
+            "torchcodec==0.16.0+cu129" \
+            "setuptools<81" \
+            "fastapi==0.136.3" \
+            "uvicorn[standard]" \
+            "pydantic>=2.0" \
+            "transformers>=5.3.0" \
+            "accelerate" \
+            "safetensors" \
+            "huggingface_hub" \
+            "modelscope" \
+            "librosa" \
+            "soundfile" \
+            "numpy" \
+            "scipy" \
+            "pyyaml" \
+        && uv pip install --python /opt/venv-jev/bin/python --no-deps -e /opt/Qwen-Audio-Jev \
+        && /opt/venv-jev/bin/python -c "import torch, transformers, soundfile, librosa, qwen_audio_jev; \
+            from qwen_audio_jev import JevModel; \
+            assert (torch.version.cuda or '').startswith('12.9'), f'Expected CUDA 12.9, got {torch.version.cuda}'; \
+            print('Verified /opt/venv-jev Qwen-Audio-Jev stack:', torch.__version__, 'CUDA', torch.version.cuda, 'transformers', transformers.__version__)"; \
+    fi
+
+ENV JEV_REPO_DIR=/opt/Qwen-Audio-Jev \
+    JEV_PYTHON=/opt/venv-jev/bin/python
+
 COPY app /app/app
 COPY deploy /app/deploy
 COPY start.py /app/start.py

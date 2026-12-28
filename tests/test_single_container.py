@@ -16,7 +16,7 @@ class SingleContainerTest(unittest.TestCase):
     def test_public_websocket_accepts_the_documented_base64_append_size(self):
         from app.services.realtime.openai_protocol import MAX_APPEND_BYTES
 
-        with patch.dict(os.environ, {"ENABLE_TTS": "false"}):
+        with patch.dict(os.environ, {"ENABLE_TTS": "false", "ENABLE_JEV": "false"}):
             _, api = launcher.services()
         limit = int(api.command[api.command.index("--ws-max-size") + 1])
         message = json.dumps(
@@ -37,7 +37,7 @@ class SingleContainerTest(unittest.TestCase):
         )
 
     def test_one_interpreter_and_local_private_endpoint(self):
-        with patch.dict(os.environ, {"ENABLE_TTS": "false"}):
+        with patch.dict(os.environ, {"ENABLE_TTS": "false", "ENABLE_JEV": "false"}):
             engine, api = launcher.services()
         self.assertEqual(engine.command[0], sys.executable)
         self.assertEqual(api.command[0], sys.executable)
@@ -53,7 +53,10 @@ class SingleContainerTest(unittest.TestCase):
 
     def test_native_port_controls_api_and_health_only(self) -> None:
         with (
-            patch.dict(os.environ, {"PORT": "17003", "ENABLE_TTS": "false"}),
+            patch.dict(
+                os.environ,
+                {"PORT": "17003", "ENABLE_TTS": "false", "ENABLE_JEV": "false"},
+            ),
             patch("dotenv.load_dotenv"),
         ):
             engine, api = launcher.services()
@@ -93,6 +96,8 @@ class SingleContainerTest(unittest.TestCase):
                 "FORCED_ALIGNER_GPU_MEMORY_UTILIZATION": "0.15",
                 "R2T2_GPU_MEMORY_UTILIZATION": "0.25",
                 "CUDA_VISIBLE_DEVICES": "0",
+                "ENABLE_TTS": "false",
+                "ENABLE_JEV": "false",
             },
         ):
             engine, api = launcher.services()
@@ -105,6 +110,10 @@ class SingleContainerTest(unittest.TestCase):
         for engine_ready, api_ready in [(True, True), (False, True), (True, False)]:
             with self.subTest(engine_ready=engine_ready, api_ready=api_ready):
                 with (
+                    patch.dict(
+                        os.environ, {"ENABLE_TTS": "false", "ENABLE_JEV": "false"}
+                    ),
+                    patch("dotenv.load_dotenv"),
                     patch.object(sys, "argv", ["start.py", "--healthcheck"]),
                     patch.object(
                         launcher,
@@ -145,7 +154,7 @@ class SingleContainerTest(unittest.TestCase):
 
     def test_cpu_starts_both_services_without_cuda(self):
         with (
-            patch.dict(os.environ, {"ENABLE_TTS": "false"}),
+            patch.dict(os.environ, {"ENABLE_TTS": "false", "ENABLE_JEV": "false"}),
             patch("dotenv.load_dotenv"),
             patch("app.core.config.settings.DEVICE", "cpu"),
             patch("app.core.device.torch.cuda.is_available", return_value=False),
@@ -158,6 +167,37 @@ class SingleContainerTest(unittest.TestCase):
             services, _ = run.call_args.args
             self.assertEqual(
                 [service.env["DEVICE"] for service in services], ["cpu"] * 2
+            )
+
+    def test_jev_enabled_spawns_jev_subprocess_and_injects_url(self):
+        with patch.dict(os.environ, {"ENABLE_TTS": "false", "ENABLE_JEV": "true"}):
+            svcs = launcher.services()
+        self.assertEqual([s.name for s in svcs], ["r2t2", "jev", "api"])
+        _, jev, api = svcs
+        self.assertEqual(jev.url, "http://127.0.0.1:8004/health")
+        self.assertEqual(jev.command[jev.command.index("--port") + 1], "8004")
+        self.assertEqual(api.env["JEV_URL"], "http://127.0.0.1:8004")
+
+    def test_tts_and_jev_enabled_spawns_four_subprocesses_and_healthcheck(self):
+        with (
+            patch.dict(os.environ, {"ENABLE_TTS": "true", "ENABLE_JEV": "true"}),
+            patch("dotenv.load_dotenv"),
+        ):
+            svcs = launcher.services()
+            self.assertEqual([s.name for s in svcs], ["r2t2", "tts", "jev", "api"])
+            with (
+                patch.object(sys, "argv", ["start.py", "--healthcheck"]),
+                patch.object(launcher, "healthy", return_value=True) as health,
+            ):
+                self.assertEqual(launcher.main(), 0)
+            self.assertEqual(
+                set(call.args[0] for call in health.call_args_list),
+                {
+                    launcher.ENGINE_URL,
+                    launcher.TTS_URL_HEALTH,
+                    launcher.JEV_URL_HEALTH,
+                    launcher.api_url(),
+                },
             )
 
     def test_shutdown_before_start_creates_no_children(self):

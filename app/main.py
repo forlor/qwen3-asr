@@ -75,10 +75,13 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("Required model integrity check failed")
     preload_models()
     from .services.jobs import get_job_manager
+    from .services.monitor import get_monitor_service
     from .services.voices import get_voice_service
 
     job_manager = get_job_manager()
     await job_manager.start()
+    monitor_service = get_monitor_service()
+    await monitor_service.start()
     try:
         get_voice_service().cleanup_expired_staging()
     except Exception as exc:
@@ -88,6 +91,11 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         await job_manager.stop()
+        try:
+            await monitor_service.stop()
+            monitor_service.close()
+        except Exception:
+            pass
         try:
             get_voice_service().close()
         except Exception:
@@ -102,6 +110,12 @@ async def lifespan(app: FastAPI):
             from .services.tts import get_tts_service
 
             await get_tts_service().aclose()
+        except Exception:
+            pass
+        try:
+            from .services.jev import get_jev_service
+
+            await get_jev_service().aclose()
         except Exception:
             pass
         shutdown_executor()

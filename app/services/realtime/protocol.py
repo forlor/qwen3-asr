@@ -44,11 +44,28 @@ class StreamTTSConfig(BaseModel):
     format: Literal["pcm", "wav"] = "pcm"
 
 
+class StreamMonitorConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    enabled: bool = False
+    enable_keywords: bool = True
+    enable_pinyin: bool = True
+    enable_jev: bool = True
+    strict_jev: bool = False
+    enable_llm_review: bool = False
+    jev_presets: Optional[list[str]] = None
+    jev_interval_sec: float = Field(default=4.0, ge=1.0, le=30.0)
+    alert_threshold: Literal["low", "medium", "high", "critical"] = "medium"
+    webhook_url: Optional[str] = None
+    keyword_categories: Optional[list[str]] = None
+    session_id: Optional[str] = None
+
+
 class StreamConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     context: str = Field(default="", max_length=MAX_CONTEXT_CHARACTERS)
     translation: Optional[StreamTranslationConfig] = None
     tts: Optional[StreamTTSConfig] = None
+    monitor: Optional[StreamMonitorConfig] = None
 
     def upstream_payload(self) -> dict[str, str]:
         """Strip gateway-only fields before sending to the private R2T2 engine."""

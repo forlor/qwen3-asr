@@ -396,4 +396,91 @@ curl -X POST http://<HOST>:17003/v1/pipeline/offline \
 | :--- | :--- | :--- |
 | `/health` | `GET` | 存活与就绪探针（不阻塞推理槽位） |
 | `/v1/status` | `GET` | 返回已加载模型、VAD 模式、GPU 显存、`translation_configured`、`tts_enabled`、`tts_ready`、`voices_count` 及实时统计 |
-| `/metrics` | `GET` | Prometheus 文本格式指标（ASR/翻译/TTS/音色提取耗时、并发与队列状态） |
+| `/metrics` | `GET` | Prometheus 文本格式指标（ASR/翻译/TTS/音色提取/Jev/监测预警耗时、并发与队列状态） |
+
+---
+
+## 十、智能语音监测与风险研判（`Qwen-Audio-3.1-Jev-Tiny` + 敏感词 + 声学特征 + 预警联动闭环）
+
+满足 **“采集—识别—研判—预警联动”** 全闭环，可独立调用，也可直接在实时 WebSocket（`WS /v1/pipeline/stream`）和离线/异步组合流水线（`POST /v1/pipeline/offline`、`POST /v1/pipeline/jobs`）中通过开关一键叠加。
+
+### 10.1 通用 Qwen-Audio-Jev 音频研判
+
+* `GET /v1/audio/jev/presets`：查询内置 8 个声学与副语言研判预设：
+  * `conflict_shout`（`noul`）：激烈争吵、吼叫、言语冲突或威胁
+  * `distress_cry`（`noul`）：哭泣、尖叫、痛苦呻吟或呼救
+  * `abnormal_sound`（`noul`）：拍桌、击打碰撞、砸物、碎裂或警报声
+  * `whisper_covert`（`noul`）：刻意压低声音、耳语密谋或规避监听
+  * `tamper_masking`（`noul`）：吹麦、敲击/遮挡麦克风或制造干扰噪声
+  * `emotion_state`（`choice`）：情绪状态分类（`calm` / `anxious` / `sad` / `angry` / `fearful`）
+  * `audio_quality`（`score`，1–5）：录音清晰度与设备采集完整性评分
+  * `risk_severity`（`score`，1–5）：综合安全与行为风险严重度评分
+* `POST /v1/audio/jev`（`multipart/form-data`）：传 `file` 或 `audio_address`，可选 `presets`（逗号分隔或 JSON 数组）及自定义 `tasks`（`noul`/`choice`/`score`）。
+
+```bash
+curl -X POST http://192.168.2.240:17003/v1/audio/jev \
+  -F "file=@clip.wav" \
+  -F "presets=conflict_shout,distress_cry,emotion_state,risk_severity"
+```
+
+### 10.2 全闭环离线监测与研判：`POST /v1/monitor/analyze`
+
+单次请求完成 **转写 + 说话人分离 + 敏感词（精确+同音模糊）+ 客观声学特征（0显存）+ Jev 窗口研判 + 多信号风险融合 + 可选大模型语境复核去误报 + 预警留痕与证据 WAV 裁剪 + 异步 Webhook 联动**。
+
+| 字段 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `file` / `audio_address` | File / str | 二选一 | 音频文件或 URL |
+| `enable_keywords` / `enable_pinyin` | bool | `true` / `true` | 开启 AC 自动机精确匹配与拼音同音模糊匹配 |
+| `enable_jev` / `strict_jev` | bool | `true` / `false` | 开启 Jev 声学研判；`strict_jev=false` 时若 Jev 未启用自动降级不报错 |
+| `jev_presets` | str | 全部 8 项 | 逗号分隔或 JSON 数组 |
+| `enable_llm_review` | bool | `false` | 调用内网 `Qwen3.8-Flash` 二次复核，过滤政策宣讲/口头禅误报并识别暗语隐晦风险 |
+| `alert_threshold` | str | `medium` | 触发入库预警与 Webhook 的最低等级：`low` / `medium` / `high` / `critical` |
+| `webhook_url` | str | 空（用全局配置） | 单次请求覆盖预警推送回调地址 |
+
+### 10.3 实时流式监测（`WS /v1/pipeline/stream` 或 `WS /v1/stream`）
+
+在建连首包 JSON 中加入 `monitor` 对象即可与实时 ASR / 翻译 / TTS 并行运行，**不阻塞实时文字推送**：
+
+```json
+{
+  "context": "谈话监听",
+  "monitor": {
+    "enabled": true,
+    "enable_keywords": true,
+    "enable_pinyin": true,
+    "enable_jev": true,
+    "enable_llm_review": false,
+    "jev_interval_sec": 4.0,
+    "alert_threshold": "medium",
+    "webhook_url": "http://biz-server/api/alerts/hook"
+  }
+}
+```
+
+服务端增量推回三类监测事件：
+* `{"type": "sensitive_hit", "utterance": 0, "hits": [...]}`：毫秒级触发，支持精确词与同音词
+* `{"type": "jev_decision", "trigger": "periodic|utterance_end|session_end", "jev_results": {...}, "acoustic_features": {...}, "risk_level": "...", "risk_score": 0}`
+* `{"type": "risk_alert", "alert": {...}}`：达到 `alert_threshold` 且通过冷却期去重时推送，同时已落库并留存证据 WAV、触发异步 Webhook
+
+### 10.4 敏感词库热管理与预警闭环处置
+
+| 接口 | 方法 | 说明 |
+| --- | --- | --- |
+| `/v1/monitor/keywords` | `GET` | 查询词库（首次启动自动预置 6 类监所/谈话领域高危词组） |
+| `/v1/monitor/keywords` | `POST` | 新增或批量更新敏感词（支持单对象或 `{"items": [...]}`），立即热加载 |
+| `/v1/monitor/keywords/{keyword_id}` | `DELETE` | 删除敏感词并立即热加载 |
+| `/v1/monitor/keywords/scan` | `POST` | 在线干跑扫描文本 `{"text": "...", "enable_pinyin": true}` |
+| `/v1/monitor/alerts` | `GET` | 分页查询历史预警（支持 `status`/`risk_level`/`source`/`session_id` 筛选） |
+| `/v1/monitor/alerts/{alert_id}` | `GET` | 查询单条预警详情（含命中词、Jev 判定、声学特征、LLM 复核理由） |
+| `/v1/monitor/alerts/{alert_id}/evidence` | `GET` | 下载/回放该条预警自动裁剪留存的 WAV 音频证据 |
+| `/v1/monitor/alerts/{alert_id}/ack` | `POST` | 闭环处置：`{"status": "acknowledged|resolved|false_positive", "operator": "王警官", "note": "..."}` |
+
+### 10.5 预警 Webhook 签名验签
+
+触发预警后异步队列（3 次指数退避重试，不阻塞推理）推送 `POST` JSON：
+* 请求头：`X-AsrServe-Event: monitor.alert.triggered`；若配置了 `MONITOR_WEBHOOK_SECRET`，附加 `X-AsrServe-Signature: sha256=<HMAC-SHA256 hex>`。
+* 请求体：`{"event": "monitor.alert.triggered", "timestamp": 1735..., "alert": { ... }}`。
+
+### 10.6 离线/异步组合流水线叠加监测
+
+在 `POST /v1/pipeline/offline` 与 `POST /v1/pipeline/jobs` 表单中直接传入 `enable_monitor=true`（可选 `monitor_enable_jev`、`monitor_enable_llm_review`、`monitor_alert_threshold`、`monitor_webhook_url`），返回 JSON 自动增加 `"monitor": {...}` 字段与 `timings_ms.monitor`。

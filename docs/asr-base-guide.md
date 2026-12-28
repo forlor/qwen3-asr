@@ -517,4 +517,46 @@ curl -X DELETE "http://192.168.2.240:17003/v1/voices/<voice_id>"
 | **TTS (`tts`, Fun-CosyVoice3-0.5B-2512)** | ~`3.5–4.5 GiB`（硬上限 `5.3 GiB`） | `ENABLE_TTS=true`, `TTS_GPU_MEMORY_FRACTION=0.22` |
 | **说话人分离 (`api`, Nemotron-3-Diarization)** | 常驻 ~`0.4 GiB`（峰值 ~`1.5 GiB`） | 自动受剩余预算硬限制 |
 | **中英互译 + 角色语义识别 (`Qwen4-25B-A3B`)** | **`0 GiB`**（走内网外部服务） | `TRANSLATION_API_BASE` |
-| **合计峰值 / 安全余量** | **约 `17–19 GiB / 24 GiB`**（保留 ~5 GiB 余量防 OOM） | `GPU_VRAM_BUDGET_GB=24` |
+| **合计峰值 / 安全余量（双模型 ASR+TTS）** | **约 `17–19 GiB / 24 GiB`**（保留 ~5 GiB 余量防 OOM） | `GPU_VRAM_BUDGET_GB=24` |
+
+---
+
+## 8. 单容器四进程模式：叠加 `Qwen-Audio-3.1-Jev-Tiny` 智能语音监测
+
+当同时需要 **ASR + TTS + Jev 声学监测研判** 三套本地模型运行在同一张 24GB RTX A5000（或 L20 `GPU_VRAM_BUDGET_GB=24`）时，单容器内自动按序拉起 4 个隔离进程：
+
+```text
+[1] r2t2 (:8001, /opt/venv)      -> Confucius4-R2T2 1.7B (vLLM)
+[2] tts  (:8003, /opt/venv-tts)  -> Fun-CosyVoice3-0.5B-2512 (transformers==4.51.3)
+[3] jev  (:8004, /opt/venv-jev)  -> Qwen-Audio-3.1-Jev-Tiny  (transformers>=5.3.0)
+[4] api  (:8000, /opt/venv)      -> FastAPI 网关 + Nemotron + 敏感词 AC/拼音 + 声学特征 + 预警闭环
+```
+
+### 24GB 三模型同卡显存预算
+
+| 进程 / 组件 | 显存分配 | 推荐配置 |
+| --- | --- | --- |
+| **ASR (`r2t2`)** | ~`9.6 GiB` | `R2T2_GPU_MEMORY_UTILIZATION=0.40` |
+| **TTS (`tts`)** | ~`4.2 GiB`（上限 `4.8 GiB`） | `ENABLE_TTS=true`, `TTS_GPU_MEMORY_FRACTION=0.20` |
+| **Jev (`jev`, 0.8B+Encoder)** | ~`2.8 GiB`（上限 `3.36 GiB`） | `ENABLE_JEV=true`, `JEV_GPU_MEMORY_FRACTION=0.14` |
+| **说话人分离 (`api`, Nemotron)** | 常驻 `0.4 GiB`（峰值 `1.5 GiB`） | 自动受剩余预算硬限制 |
+| **敏感词 + 客观声学特征 + LLM 复核** | **`0 GiB`** | CPU + 外接 `TRANSLATION_API_BASE` |
+| **合计峰值 / 余量** | **约 `19.0–20.5 GiB / 24 GiB`** | `GPU_VRAM_BUDGET_GB=24` |
+
+### 下载 Jev 权重并启用命令
+
+```bash
+# 1. 重编镜像（利用 Docker 缓存，仅增量构建 pypinyin 与 /opt/venv-jev 层）
+TARGET=cu129 ./build.sh
+
+# 2. 一次性下载 FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny（~1.88GB）到宿主机模型目录
+docker run --rm \
+  -e HF_HUB_OFFLINE=0 \
+  -v /opt/models/qwen3-asr:/app/models \
+  quantatrisk/asrserve:gpu --download-jev-model
+
+# 3. 修改 .env：ENABLE_JEV=true，并按需调整 R2T2=0.40 / TTS=0.20 / JEV=0.14 后重启
+docker compose up -d --force-recreate
+```
+
+> 若暂不下载本地 Jev 权重（保持 `ENABLE_JEV=false`），**敏感词精确/同音监测、客观声学特征（音量骤升/削波/静默/抢话）、大模型语义复核、预警落库/证据 WAV 留存与 Webhook 联动仍全部可用**，且可随时配置 `JEV_URL=http://<外部Jev服务IP>:8004` 外接独立 35B `Qwen-Audio-3.1-Jev` 节点。

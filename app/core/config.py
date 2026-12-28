@@ -105,6 +105,27 @@ class Settings:
     VOICE_EXTRACT_AUTO_REGISTER_THRESHOLD: float = 0.85
     VOICE_EXTRACT_STAGING_TTL_HOURS: float = 24.0
 
+    # Jev 音频研判模块配置（单容器隔离 venv 子进程 Qwen-Audio-3.1-Jev-Tiny，或外接独立服务）
+    ENABLE_JEV: bool = False
+    JEV_URL: str = ""  # 单容器内默认由 entrypoint 注入 http://127.0.0.1:8004
+    JEV_INTERNAL_TOKEN: str = ""
+    JEV_MODEL_PATH: str = str(BASE_DIR / "models/jev/Qwen-Audio-3.1-Jev-Tiny")
+    JEV_MODEL_VARIANT: str = "qwen-audio-3.1-jev-tiny"
+    JEV_GPU_MEMORY_FRACTION: float = 0.14
+    JEV_TIMEOUT_SECONDS: float = 30.0
+    JEV_MAX_CONCURRENT_REQUESTS: int = 4
+
+    # 智能语音监测与风险研判配置（SQLite + 证据片段留存 + 异步 Webhook 联动）
+    MONITOR_DB_PATH: str = str(BASE_DIR / "data" / "monitor.db")
+    MONITOR_STORAGE_DIR: str = str(BASE_DIR / "data" / "monitor_alerts")
+    MONITOR_SEED_DEFAULT_KEYWORDS: bool = True
+    MONITOR_WEBHOOK_URL: str = ""
+    MONITOR_WEBHOOK_SECRET: str = ""
+    MONITOR_WEBHOOK_TIMEOUT_SECONDS: float = 10.0
+    MONITOR_ALERT_COOLDOWN_SECONDS: float = 15.0
+    MONITOR_ALERT_RETENTION_HOURS: float = 720.0  # 默认留存 30 天
+    MONITOR_MAX_ALERTS: int = 100000
+
     def __init__(self) -> None:
         """从环境变量读取配置"""
         self._load_from_env()
@@ -360,6 +381,91 @@ class Settings:
                 str(self.VOICE_EXTRACT_STAGING_TTL_HOURS),
             )
         )
+
+        # Jev 音频研判模块配置
+        self.ENABLE_JEV = (
+            os.getenv("ENABLE_JEV", "false").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
+        self.JEV_URL = os.getenv("JEV_URL", self.JEV_URL).strip().rstrip("/")
+        self.JEV_INTERNAL_TOKEN = os.getenv(
+            "JEV_INTERNAL_TOKEN", self.JEV_INTERNAL_TOKEN
+        ).strip()
+        self.JEV_MODEL_PATH = os.path.expanduser(
+            os.getenv("JEV_MODEL_PATH", self.JEV_MODEL_PATH)
+        )
+        self.JEV_MODEL_VARIANT = (
+            os.getenv("JEV_MODEL_VARIANT", self.JEV_MODEL_VARIANT).strip()
+            or "qwen-audio-3.1-jev-tiny"
+        )
+        self.JEV_GPU_MEMORY_FRACTION = float(
+            os.getenv("JEV_GPU_MEMORY_FRACTION", str(self.JEV_GPU_MEMORY_FRACTION))
+        )
+        if not 0.05 <= self.JEV_GPU_MEMORY_FRACTION <= 0.95:
+            raise ValueError("JEV_GPU_MEMORY_FRACTION must be between 0.05 and 0.95")
+        self.JEV_TIMEOUT_SECONDS = float(
+            os.getenv("JEV_TIMEOUT_SECONDS", str(self.JEV_TIMEOUT_SECONDS))
+        )
+        if not math.isfinite(self.JEV_TIMEOUT_SECONDS) or self.JEV_TIMEOUT_SECONDS <= 0:
+            raise ValueError("JEV_TIMEOUT_SECONDS must be positive")
+        self.JEV_MAX_CONCURRENT_REQUESTS = int(
+            os.getenv(
+                "JEV_MAX_CONCURRENT_REQUESTS", str(self.JEV_MAX_CONCURRENT_REQUESTS)
+            )
+        )
+        if not 1 <= self.JEV_MAX_CONCURRENT_REQUESTS <= 32:
+            raise ValueError("JEV_MAX_CONCURRENT_REQUESTS must be between 1 and 32")
+
+        # 智能语音监测与风险研判配置
+        self.MONITOR_DB_PATH = os.path.expanduser(
+            os.getenv("MONITOR_DB_PATH", self.MONITOR_DB_PATH)
+        )
+        self.MONITOR_STORAGE_DIR = os.path.expanduser(
+            os.getenv("MONITOR_STORAGE_DIR", self.MONITOR_STORAGE_DIR)
+        )
+        self.MONITOR_SEED_DEFAULT_KEYWORDS = (
+            os.getenv("MONITOR_SEED_DEFAULT_KEYWORDS", "true").strip().lower()
+            not in {"0", "false", "no", "off"}
+        )
+        self.MONITOR_WEBHOOK_URL = os.getenv(
+            "MONITOR_WEBHOOK_URL", self.MONITOR_WEBHOOK_URL
+        ).strip()
+        self.MONITOR_WEBHOOK_SECRET = os.getenv(
+            "MONITOR_WEBHOOK_SECRET", self.MONITOR_WEBHOOK_SECRET
+        ).strip()
+        self.MONITOR_WEBHOOK_TIMEOUT_SECONDS = float(
+            os.getenv(
+                "MONITOR_WEBHOOK_TIMEOUT_SECONDS",
+                str(self.MONITOR_WEBHOOK_TIMEOUT_SECONDS),
+            )
+        )
+        self.MONITOR_ALERT_COOLDOWN_SECONDS = float(
+            os.getenv(
+                "MONITOR_ALERT_COOLDOWN_SECONDS",
+                str(self.MONITOR_ALERT_COOLDOWN_SECONDS),
+            )
+        )
+        if (
+            not math.isfinite(self.MONITOR_ALERT_COOLDOWN_SECONDS)
+            or self.MONITOR_ALERT_COOLDOWN_SECONDS < 0
+        ):
+            raise ValueError("MONITOR_ALERT_COOLDOWN_SECONDS must be non-negative")
+        self.MONITOR_ALERT_RETENTION_HOURS = float(
+            os.getenv(
+                "MONITOR_ALERT_RETENTION_HOURS",
+                str(self.MONITOR_ALERT_RETENTION_HOURS),
+            )
+        )
+        if (
+            not math.isfinite(self.MONITOR_ALERT_RETENTION_HOURS)
+            or self.MONITOR_ALERT_RETENTION_HOURS < 0
+        ):
+            raise ValueError("MONITOR_ALERT_RETENTION_HOURS must be non-negative")
+        self.MONITOR_MAX_ALERTS = int(
+            os.getenv("MONITOR_MAX_ALERTS", str(self.MONITOR_MAX_ALERTS))
+        )
+        if self.MONITOR_MAX_ALERTS < 0:
+            raise ValueError("MONITOR_MAX_ALERTS must be non-negative")
 
     @staticmethod
     def _parse_api_keys(raw: str) -> dict[str, str]:

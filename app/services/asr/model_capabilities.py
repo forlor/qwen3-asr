@@ -12,6 +12,7 @@ from app.services.realtime.protocol import MODEL_REPOSITORY, MODEL_REVISION
 from .punctuation import MODEL_HASHES, MODEL_ID, MODEL_REVISION as PUNCTUATION_REVISION
 
 TTS_MODEL_ID = "FunAudioLLM/Fun-CosyVoice3-0.5B-2512"
+JEV_MODEL_ID = "FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny"
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,29 @@ def _is_tts_enabled() -> bool:
     return os.getenv("ENABLE_TTS", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def get_jev_model_asset() -> ModelAsset:
+    """Return the optional FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny model asset."""
+    return ModelAsset(
+        model_id=JEV_MODEL_ID,
+        description="Qwen-Audio-3.1-Jev-Tiny",
+        required_patterns=("config.json",),
+        alternative_required_patterns=(
+            ("model.safetensors",),
+            ("model.safetensors.index.json", "model-*.safetensors"),
+        ),
+        min_total_size_bytes=500_000_000,
+        local_dir=settings.JEV_MODEL_PATH,
+        hub="modelscope",
+        download_all=True,
+    )
+
+
+def _is_jev_enabled() -> bool:
+    if settings.ENABLE_JEV:
+        return True
+    return os.getenv("ENABLE_JEV", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def get_model_assets() -> list[ModelAsset]:
     assets = [
         *get_huggingface_assets(),
@@ -111,4 +135,6 @@ def get_model_assets() -> list[ModelAsset]:
     ]
     if _is_tts_enabled():
         assets.append(get_tts_model_asset())
+    if _is_jev_enabled():
+        assets.append(get_jev_model_asset())
     return assets

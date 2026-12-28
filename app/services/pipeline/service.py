@@ -34,6 +34,7 @@ async def run_post_asr_pipeline(
     *,
     asr_payload: dict[str, Any],
     asr_elapsed_ms: float = 0.0,
+    audio_path: Optional[str] = None,
     enable_translation: bool = False,
     translation_direction: str = "auto",
     translation_glossary: Optional[dict[str, str]] = None,
@@ -48,12 +49,24 @@ async def run_post_asr_pipeline(
     tts_speed: float = 1.0,
     tts_auto_prosody: bool = False,
     tts_response_format: str = "wav",
+    enable_monitor: bool = False,
+    monitor_enable_jev: bool = True,
+    monitor_strict_jev: bool = False,
+    monitor_jev_presets: Optional[list[str]] = None,
+    monitor_enable_llm_review: bool = False,
+    monitor_alert_threshold: str = "medium",
+    monitor_webhook_url: Optional[str] = None,
+    monitor_keyword_categories: Optional[list[str]] = None,
+    monitor_save_alert: bool = True,
+    monitor_source: str = "offline",
+    monitor_job_id: Optional[str] = None,
+    monitor_tenant: str = "default",
     audio_output_path: Optional[str] = None,
     audio_url: Optional[str] = None,
     include_audio_base64: bool = True,
     progress_callback: Optional[Callable[[str, int], None]] = None,
 ) -> tuple[dict[str, Any], Optional[bytes], Optional[str]]:
-    """Run optional Translation and TTS stages on top of an ASR verbose_json payload."""
+    """Run optional Translation, TTS, and Intelligent Monitor stages on top of ASR output."""
     clean_tts_source = (tts_source or "auto").strip().lower()
     if clean_tts_source not in {"auto", "translated", "asr"}:
         raise InvalidParameterException(
@@ -260,6 +273,48 @@ async def run_post_asr_pipeline(
         if progress_callback is not None:
             progress_callback("synthesizing", 98)
 
+    # Stage 4: Optional Intelligent Monitoring & Risk Assessment
+    monitor_block: dict[str, Any] = {"enabled": False}
+    if enable_monitor:
+        if progress_callback is not None:
+            progress_callback("monitoring", 99)
+        from app.services.monitor import get_monitor_service
+
+        mon_start = time.perf_counter()
+        mon_res = await get_monitor_service().analyze_audio(
+            audio_path,
+            asr_payload=asr_payload,
+            enable_keywords=True,
+            enable_pinyin=True,
+            enable_jev=monitor_enable_jev,
+            strict_jev=monitor_strict_jev,
+            jev_presets=monitor_jev_presets,
+            enable_llm_review=monitor_enable_llm_review,
+            alert_threshold=monitor_alert_threshold,
+            webhook_url=monitor_webhook_url,
+            source=monitor_source,
+            job_id=monitor_job_id,
+            tenant=monitor_tenant,
+            keyword_categories=monitor_keyword_categories,
+            save_alert=monitor_save_alert,
+        )
+        timings_ms["monitor"] = round((time.perf_counter() - mon_start) * 1000.0, 2)
+        monitor_block = {
+            "enabled": True,
+            "risk_level": mon_res["risk_level"],
+            "risk_score": mon_res["risk_score"],
+            "categories": mon_res["categories"],
+            "summary": mon_res["summary"],
+            "reasons": mon_res["reasons"],
+            "recommended_action": mon_res["recommended_action"],
+            "keyword_hits": mon_res["keyword_hits"],
+            "acoustic_features": mon_res["acoustic_features"],
+            "jev_results": mon_res["jev_results"],
+            "jev_degraded": mon_res["jev_degraded"],
+            "llm_review": mon_res["llm_review"],
+            "alert": mon_res["alert"],
+        }
+
     timings_ms["total"] = round(
         asr_elapsed_ms + (time.perf_counter() - total_started) * 1000.0, 2
     )
@@ -268,6 +323,7 @@ async def run_post_asr_pipeline(
         "asr": asr_payload,
         "translation": translation_block,
         "tts": tts_block,
+        "monitor": monitor_block,
         "timings_ms": timings_ms,
     }
     return result, synthesized_bytes, synthesized_media_type

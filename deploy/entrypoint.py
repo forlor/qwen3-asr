@@ -17,6 +17,7 @@ from pathlib import Path
 logger = logging.getLogger("single-container")
 ENGINE_URL = "http://127.0.0.1:8001/health"
 TTS_URL_HEALTH = "http://127.0.0.1:8003/health"
+JEV_URL_HEALTH = "http://127.0.0.1:8004/health"
 
 
 def _tts_enabled() -> bool:
@@ -30,6 +31,22 @@ def _tts_enabled() -> bool:
 
 def _resolve_tts_python() -> str:
     configured = os.environ.get("TTS_PYTHON", "/opt/venv-tts/bin/python").strip()
+    if configured and Path(configured).is_file():
+        return configured
+    return sys.executable
+
+
+def _jev_enabled() -> bool:
+    return os.environ.get("ENABLE_JEV", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _resolve_jev_python() -> str:
+    configured = os.environ.get("JEV_PYTHON", "/opt/venv-jev/bin/python").strip()
     if configured and Path(configured).is_file():
         return configured
     return sys.executable
@@ -233,6 +250,35 @@ def services() -> list[Service]:
                 tts_env,
             )
         )
+    if _jev_enabled():
+        jev_env = dict(os.environ)
+        jev_env.pop("PYTHONHOME", None)
+        jev_env.update(
+            {
+                "PYTHONPATH": repo_root,
+                "JEV_REPO_DIR": os.environ.get("JEV_REPO_DIR", "/opt/Qwen-Audio-Jev"),
+            }
+        )
+        api_env["JEV_URL"] = "http://127.0.0.1:8004"
+        result.append(
+            Service(
+                "jev",
+                [
+                    _resolve_jev_python(),
+                    "-m",
+                    "uvicorn",
+                    "app.services.jev.server:create_app",
+                    "--factory",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "8004",
+                ],
+                JEV_URL_HEALTH,
+                "ready",
+                jev_env,
+            )
+        )
     result.append(
         Service(
             "api",
@@ -270,13 +316,16 @@ def main() -> int:
     parser.add_argument("--healthcheck", action="store_true")
     parser.add_argument("--download-models", action="store_true")
     parser.add_argument("--download-tts-model", action="store_true")
+    parser.add_argument("--download-jev-model", action="store_true")
     args = parser.parse_args()
     if args.healthcheck:
         tts_ok = (not _tts_enabled()) or healthy(TTS_URL_HEALTH, "ready")
+        jev_ok = (not _jev_enabled()) or healthy(JEV_URL_HEALTH, "ready")
         return (
             0
             if healthy(ENGINE_URL, "ready")
             and tts_ok
+            and jev_ok
             and healthy(api_url(), "model_loaded")
             else 1
         )
@@ -287,6 +336,10 @@ def main() -> int:
         from app.utils.download_models import download_tts_model
 
         return 0 if download_tts_model() else 1
+    if args.download_jev_model:
+        from app.utils.download_models import download_jev_model
+
+        return 0 if download_jev_model() else 1
     from app.bootstrap import ensure_models_downloaded
 
     if args.download_models:

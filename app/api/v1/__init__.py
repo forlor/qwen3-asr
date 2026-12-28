@@ -11,7 +11,9 @@ from ...core.exceptions import AuthenticationException
 from ...core.metrics import get_metrics
 from ...core.security import validate_token
 from ...services.asr.runtime import get_runtime_router
+from ...services.jev import get_jev_service
 from ...services.jobs import get_job_manager
+from ...services.monitor import get_monitor_service
 from ...services.translation import get_translation_service
 from ...services.tts import get_tts_service
 from ...services.voices import get_voice_service
@@ -22,6 +24,8 @@ from .translate import router as translate_router
 from .tts import router as tts_router
 from .voices import router as voices_router
 from .pipeline import router as pipeline_router
+from .jev import router as jev_router
+from .monitor import router as monitor_router
 
 api_router = APIRouter()
 
@@ -43,8 +47,14 @@ api_router.include_router(tts_router)
 # 音色库与双人谈话音色提取 API
 api_router.include_router(voices_router)
 
-# 离线/异步可组合一站式流水线 API（ASR + 可选翻译 + 可选 TTS）
+# 离线/异步可组合一站式流水线 API（ASR + 可选翻译 + 可选 TTS + 可选监测）
 api_router.include_router(pipeline_router)
+
+# Qwen-Audio-3.1-Jev 音频研判 API
+api_router.include_router(jev_router)
+
+# 智能语音监测与风险研判 API
+api_router.include_router(monitor_router)
 
 
 def _safe_job_stats() -> dict[str, int]:
@@ -109,6 +119,8 @@ async def metrics(request: Request):
 
 _TTS_HEALTH_CACHE: tuple[float, dict[str, object]] = (0.0, {"ready": False, "configured": False})
 _TTS_HEALTH_TTL_SEC = 2.0
+_JEV_HEALTH_CACHE: tuple[float, dict[str, object]] = (0.0, {"ready": False, "configured": False})
+_JEV_HEALTH_TTL_SEC = 2.0
 
 
 async def _cached_tts_health() -> dict[str, object]:
@@ -125,6 +137,20 @@ async def _cached_tts_health() -> dict[str, object]:
     return fresh
 
 
+async def _cached_jev_health() -> dict[str, object]:
+    global _JEV_HEALTH_CACHE
+    jev_svc = get_jev_service()
+    if not (settings.ENABLE_JEV or jev_svc.is_configured):
+        return {"ready": False, "configured": False}
+    now = time.monotonic()
+    cached_at, cached_val = _JEV_HEALTH_CACHE
+    if (now - cached_at) < _JEV_HEALTH_TTL_SEC:
+        return cached_val
+    fresh = await jev_svc.health()
+    _JEV_HEALTH_CACHE = (now, fresh)
+    return fresh
+
+
 @api_router.get("/v1/status", summary="底座运行状态总览")
 async def service_status(request: Request):
     result, content = validate_token(request)
@@ -133,10 +159,15 @@ async def service_status(request: Request):
     runtime_router = get_runtime_router()
     mem = runtime_router.get_memory_usage()
     tts_health = await _cached_tts_health()
+    jev_health = await _cached_jev_health()
     try:
         voices_count = get_voice_service().count_voices()
     except Exception:
         voices_count = 0
+    try:
+        monitor_summary = get_monitor_service().status_summary()
+    except Exception:
+        monitor_summary = {"keywords_count": 0, "pending_alerts": 0}
     return {
         "app": settings.APP_NAME,
         "version": settings.APP_VERSION,
@@ -151,6 +182,10 @@ async def service_status(request: Request):
         "tts_enabled": settings.ENABLE_TTS,
         "tts_ready": bool(tts_health.get("ready")),
         "voices_count": voices_count,
+        "jev_enabled": settings.ENABLE_JEV,
+        "jev_ready": bool(jev_health.get("ready")),
+        "monitor_keywords_count": int(monitor_summary.get("keywords_count", 0)),
+        "monitor_pending_alerts": int(monitor_summary.get("pending_alerts", 0)),
         "metrics": get_metrics().snapshot(
             offline_active=int(mem.get("active_offline_requests", 0)),
             offline_max=int(mem.get("max_concurrent_offline", 1)),

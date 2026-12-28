@@ -51,6 +51,40 @@ def download_tts_model() -> bool:
     return True
 
 
+def download_jev_model() -> bool:
+    """Download and verify FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny weights into JEV_MODEL_PATH."""
+    from pathlib import Path
+    from app.services.asr.model_capabilities import get_jev_model_asset
+    from app.utils.model_loader import ModelIntegritySpec, _check_model_integrity_spec
+
+    asset = get_jev_model_asset()
+    assert asset.local_dir is not None
+    spec = ModelIntegritySpec(
+        description=asset.description,
+        path=Path(asset.local_dir),
+        required_patterns=asset.required_patterns,
+        alternative_required_patterns=asset.alternative_required_patterns,
+        min_total_size_bytes=asset.min_total_size_bytes,
+    )
+    if _check_model_integrity_spec(spec)["ok"]:
+        print("Jev model already ready:", asset.local_dir)
+        return True
+    if is_huggingface_offline():
+        print("Offline mode: Jev model files are missing at", asset.local_dir)
+        return False
+    try:
+        _download_modelscope_asset(asset)
+        print("Downloaded", asset.model_id, "to", asset.local_dir)
+    except Exception as error:
+        print("Jev model download failed:", asset.model_id, str(error))
+        return False
+    if not _check_model_integrity_spec(spec)["ok"]:
+        print("Jev model integrity check failed after download:", asset.local_dir)
+        return False
+    print("Jev model is ready:", asset.local_dir)
+    return True
+
+
 def check_all_models() -> list[tuple[str, str, str | None]]:
     from app.utils.model_loader import (
         _build_required_model_integrity_specs,

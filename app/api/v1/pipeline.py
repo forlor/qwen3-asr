@@ -30,7 +30,11 @@ from app.services.pipeline import resolve_direction_langs, run_post_asr_pipeline
 from app.services.translation import get_translation_service
 from app.services.tts import get_tts_service
 from app.services.voices import get_voice_service
-from app.utils.audio import cleanup_temp_file, save_upload_file_to_temp_file
+from app.utils.audio import (
+    cleanup_temp_file,
+    download_audio_to_temp_file,
+    save_upload_file_to_temp_file,
+)
 
 from .common import (
     auth_error_response as _auth_error,
@@ -112,7 +116,17 @@ async def pipeline_offline(
         default=False, description="是否结合文本语义自动加 [breath]/[sigh]/<strong> 微动作标签"
     ),
     tts_response_format: Literal["wav", "mp3", "pcm"] = Form(default="wav"),
-    # 5. 返回模式
+    # 5. 智能语音监测与风险研判开关与参数
+    enable_monitor: bool = Form(
+        default=False, description="是否开启智能语音监测与风险研判（敏感词 + 声学特征 + Jev + 预警）"
+    ),
+    monitor_enable_jev: bool = Form(default=True),
+    monitor_enable_llm_review: bool = Form(default=False),
+    monitor_alert_threshold: Literal["low", "medium", "high", "critical"] = Form(
+        default="medium"
+    ),
+    monitor_webhook_url: Optional[str] = Form(default=None),
+    # 6. 返回模式
     return_mode: Literal["json", "audio"] = Form(
         default="json",
         description="返回模式：json（完整结构化结果）/ audio（直接返回合成音频流，需 enable_tts=true）",
@@ -152,6 +166,11 @@ async def pipeline_offline(
     context, ctx_err = build_asr_context(language, prompt, hotwords)
     if ctx_err is not None:
         return ctx_err
+
+    if enable_monitor:
+        mon_wh_err = validate_webhook_url(monitor_webhook_url)
+        if mon_wh_err is not None:
+            return mon_wh_err
 
     try:
         glossary_dict = _parse_glossary(translation_glossary)
@@ -203,13 +222,25 @@ async def pipeline_offline(
             except Exception:
                 prompt_wav_path = raw_prompt
 
+        monitor_audio_path: Optional[str] = None
+        if enable_monitor:
+            if file is not None:
+                monitor_audio_path, _ = await save_upload_file_to_temp_file(file)
+                cleanup_paths.append(monitor_audio_path)
+            elif audio_address:
+                monitor_audio_path = await run_sync(
+                    download_audio_to_temp_file, audio_address.strip()
+                )
+                cleanup_paths.append(monitor_audio_path)
+
         asr_started = time.perf_counter()
         transcription_service = get_offline_transcription_service()
         inference_task = await transcription_service.start_transcription(
             audio_data=None,
-            audio_file=file,
+            audio_file=None if monitor_audio_path else file,
+            uploaded_path=monitor_audio_path,
             filename=file.filename if file is not None else None,
-            audio_address=audio_address,
+            audio_address=None if monitor_audio_path else audio_address,
             options=OfflineTranscriptionOptions(
                 sample_rate=16000,
                 hotwords=context,
@@ -231,6 +262,7 @@ async def pipeline_offline(
         result, audio_bytes, media_type = await run_post_asr_pipeline(
             asr_payload=asr_payload,
             asr_elapsed_ms=asr_elapsed_ms,
+            audio_path=monitor_audio_path,
             enable_translation=enable_translation,
             translation_direction=translation_direction,
             translation_glossary=glossary_dict,
@@ -245,6 +277,12 @@ async def pipeline_offline(
             tts_speed=tts_speed,
             tts_auto_prosody=tts_auto_prosody,
             tts_response_format=tts_response_format,
+            enable_monitor=enable_monitor,
+            monitor_enable_jev=monitor_enable_jev,
+            monitor_enable_llm_review=monitor_enable_llm_review,
+            monitor_alert_threshold=monitor_alert_threshold,
+            monitor_webhook_url=monitor_webhook_url,
+            monitor_source="offline",
             include_audio_base64=(return_mode == "json"),
         )
 
@@ -315,6 +353,13 @@ async def create_pipeline_job(
     tts_speed: float = Form(default=1.0, ge=0.5, le=2.0),
     tts_auto_prosody: bool = Form(default=False),
     tts_response_format: Literal["wav", "mp3", "pcm"] = Form(default="wav"),
+    enable_monitor: bool = Form(default=False),
+    monitor_enable_jev: bool = Form(default=True),
+    monitor_enable_llm_review: bool = Form(default=False),
+    monitor_alert_threshold: Literal["low", "medium", "high", "critical"] = Form(
+        default="medium"
+    ),
+    monitor_webhook_url: Optional[str] = Form(default=None),
     webhook_url: Optional[str] = Form(default=None),
 ):
     valid, _ = validate_token(request)
@@ -343,9 +388,18 @@ async def create_pipeline_job(
     if ctx_err is not None:
         return ctx_err
 
+    if enable_monitor:
+        mon_wh_err = validate_webhook_url(monitor_webhook_url)
+        if mon_wh_err is not None:
+            return mon_wh_err
+
     webhook_err = validate_webhook_url(webhook_url)
     if webhook_err is not None:
         return webhook_err
+    if enable_monitor:
+        mon_wh_err = validate_webhook_url(monitor_webhook_url)
+        if mon_wh_err is not None:
+            return mon_wh_err
 
     try:
         glossary_dict = _parse_glossary(translation_glossary)
@@ -398,6 +452,11 @@ async def create_pipeline_job(
         "tts_speed": tts_speed,
         "tts_auto_prosody": tts_auto_prosody,
         "tts_response_format": tts_response_format,
+        "enable_monitor": enable_monitor,
+        "monitor_enable_jev": monitor_enable_jev,
+        "monitor_enable_llm_review": monitor_enable_llm_review,
+        "monitor_alert_threshold": monitor_alert_threshold,
+        "monitor_webhook_url": monitor_webhook_url,
     }
 
     try:

@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import time
+import uuid
 from contextlib import suppress
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -12,6 +13,8 @@ from app.core.config import settings
 from app.core.exceptions import APIException
 from app.core.metrics import get_metrics
 from app.core.security import validate_websocket_token
+from app.services.jev import get_jev_service
+from app.services.monitor import RealtimeMonitorBridge, get_monitor_service
 from app.services.translation import RealtimeTranslationBridge, get_translation_service
 from app.services.tts import RealtimeTTSBridge, get_tts_service
 from app.services.voices import get_voice_service
@@ -104,6 +107,43 @@ async def handle_stream(websocket: WebSocket):
                 config.tts.source in {"auto", "translated"}
             )
 
+        monitor_bridge: RealtimeMonitorBridge | None = None
+        if config.monitor and config.monitor.enabled:
+            if config.monitor.webhook_url and not config.monitor.webhook_url.startswith(
+                ("http://", "https://")
+            ):
+                raise StreamError(
+                    "invalid_config",
+                    "monitor.webhook_url must start with http:// or https://",
+                    400,
+                )
+            if (
+                config.monitor.enable_jev
+                and config.monitor.strict_jev
+                and not get_jev_service().is_configured
+            ):
+                raise StreamError(
+                    "jev_unavailable",
+                    "Realtime Jev monitoring requested with strict_jev=true but Jev is not configured",
+                    503,
+                )
+            mon_session_id = (
+                config.monitor.session_id or f"ws-{uuid.uuid4().hex[:12]}"
+            )
+            monitor_bridge = get_monitor_service().create_realtime_bridge(
+                session_id=mon_session_id,
+                enable_keywords=config.monitor.enable_keywords,
+                enable_pinyin=config.monitor.enable_pinyin,
+                enable_jev=config.monitor.enable_jev,
+                strict_jev=config.monitor.strict_jev,
+                enable_llm_review=config.monitor.enable_llm_review,
+                jev_presets=config.monitor.jev_presets,
+                jev_interval_sec=config.monitor.jev_interval_sec,
+                alert_threshold=config.monitor.alert_threshold,
+                webhook_url=config.monitor.webhook_url,
+                keyword_categories=config.monitor.keyword_categories,
+            )
+
         speakers = SpeakerStream()
         async with open_stream(config) as (upstream, ready):
             lock = asyncio.Lock()
@@ -119,9 +159,13 @@ async def handle_stream(websocket: WebSocket):
             tts_done = asyncio.Event()
             if tts_bridge is None:
                 tts_done.set()
+            monitor_queue: asyncio.Queue[dict | None] = asyncio.Queue(maxsize=16)
+            monitor_done = asyncio.Event()
+            if monitor_bridge is None:
+                monitor_done.set()
 
             async def send(*events):
-                async with lock:  # Audio, translation, and TTS tasks share one WS.
+                async with lock:  # Audio, translation, TTS, and monitor tasks share one WS.
                     for event in events:
                         await asyncio.wait_for(websocket.send_json(event), 10)
 
@@ -131,11 +175,38 @@ async def handle_stream(websocket: WebSocket):
                 speaker_diarization=speakers.model is not None,
                 translation=translator is not None,
                 tts=tts_bridge is not None,
+                monitor=monitor_bridge is not None,
             )
             if tts_bridge is not None:
                 ready_payload["tts_voice"] = tts_bridge.voice_id
                 ready_payload["tts_format"] = tts_bridge.audio_format
+            if monitor_bridge is not None:
+                ready_payload["monitor_session_id"] = monitor_bridge.session_id
             await send(ready_payload)
+
+            async def run_monitor():
+                if monitor_bridge is None:
+                    return
+                try:
+                    while True:
+                        item = await monitor_queue.get()
+                        if item is None:
+                            return
+                        out_events = await monitor_bridge.evaluate_window(
+                            pcm_bytes=item.get("pcm"),
+                            start_sec=item.get("start_sec"),
+                            end_sec=item.get("end_sec"),
+                            transcript_excerpt=str(item.get("excerpt") or ""),
+                            trigger=str(item.get("trigger") or "periodic"),
+                        )
+                        if out_events:
+                            await send(*out_events)
+                except Exception as exc:
+                    logger.warning("Realtime monitor worker error: %s", exc)
+                finally:
+                    monitor_done.set()
+
+            monitor_task = asyncio.create_task(run_monitor())
 
             async def run_tts():
                 if tts_bridge is None:
@@ -221,6 +292,21 @@ async def handle_stream(websocket: WebSocket):
                         await asyncio.wait_for(upstream.send(data), 5)
                         if speakers.model is not None:
                             await asyncio.wait_for(speaker_queue.put(data), 5)
+                        if monitor_bridge is not None and monitor_bridge.feed_audio(data):
+                            pcm_win, w_start, w_end = monitor_bridge.snapshot_audio_window()
+                            try:
+                                monitor_queue.put_nowait(
+                                    {
+                                        "pcm": pcm_win,
+                                        "start_sec": w_start,
+                                        "end_sec": w_end,
+                                        "excerpt": "",
+                                        "trigger": "periodic",
+                                    }
+                                )
+                            except asyncio.QueueFull:
+                                # Non-blocking: coalesce slow periodic windows so ASR never stalls.
+                                pass
                     elif message.get("text") == "end":
                         ended = True
                         await asyncio.wait_for(upstream.send("end"), 5)
@@ -247,6 +333,17 @@ async def handle_stream(websocket: WebSocket):
                     utt_idx = int(event.get("utterance", 0))
                     if delta and tts_bridge is not None and not tts_feed_from_translation:
                         asr_buffers[utt_idx] = asr_buffers.get(utt_idx, "") + delta
+                    monitor_hits_to_send: list[dict] = []
+                    if delta and monitor_bridge is not None:
+                        new_hits = monitor_bridge.scan_delta(delta)
+                        if new_hits:
+                            monitor_hits_to_send.append(
+                                {
+                                    "type": "sensitive_hit",
+                                    "utterance": utt_idx,
+                                    "hits": new_hits,
+                                }
+                            )
                     spoken = spoken or bool(delta.strip())
                     if event["utterance_end"]:
                         if spoken:
@@ -259,9 +356,35 @@ async def handle_stream(websocket: WebSocket):
                                 await asyncio.wait_for(
                                     tts_queue.put((utt_idx, utt_text)), 10
                                 )
+                        if monitor_bridge is not None:
+                            fin_hits, excerpt = monitor_bridge.finalize_utterance("")
+                            if fin_hits:
+                                monitor_hits_to_send.append(
+                                    {
+                                        "type": "sensitive_hit",
+                                        "utterance": utt_idx,
+                                        "hits": fin_hits,
+                                    }
+                                )
+                            if excerpt or fin_hits:
+                                pcm_win, w_start, w_end = monitor_bridge.snapshot_audio_window()
+                                try:
+                                    monitor_queue.put_nowait(
+                                        {
+                                            "pcm": pcm_win,
+                                            "start_sec": w_start,
+                                            "end_sec": w_end,
+                                            "excerpt": excerpt,
+                                            "trigger": "utterance_end",
+                                        }
+                                    )
+                                except asyncio.QueueFull:
+                                    pass
                         start_ms, spoken = event["audio_ms"], False
                     if event["done"]:
-                        # Flush speakers, translation, and TTS in strict pipeline order before done.
+                        if monitor_hits_to_send:
+                            await send(*monitor_hits_to_send)
+                        # Flush speakers, translation, TTS, and monitor before done.
                         if not speaker_end_queued:
                             speaker_end_queued = True
                             await asyncio.wait_for(speaker_queue.put(None), 5)
@@ -279,10 +402,37 @@ async def handle_stream(websocket: WebSocket):
                                         )
                             await asyncio.wait_for(tts_queue.put(None), 5)
                             await asyncio.wait_for(tts_done.wait(), 60)
+                        if monitor_bridge is not None:
+                            fin_hits, excerpt = monitor_bridge.finalize_utterance("")
+                            if fin_hits:
+                                await send(
+                                    {
+                                        "type": "sensitive_hit",
+                                        "utterance": utt_idx,
+                                        "hits": fin_hits,
+                                    }
+                                )
+                            pcm_win, w_start, w_end = monitor_bridge.snapshot_audio_window()
+                            if pcm_win or excerpt or fin_hits:
+                                await asyncio.wait_for(
+                                    monitor_queue.put(
+                                        {
+                                            "pcm": pcm_win,
+                                            "start_sec": w_start,
+                                            "end_sec": w_end,
+                                            "excerpt": excerpt,
+                                            "trigger": "session_end",
+                                        }
+                                    ),
+                                    5,
+                                )
+                            await asyncio.wait_for(monitor_queue.put(None), 5)
+                            with suppress(asyncio.TimeoutError):
+                                await asyncio.wait_for(monitor_done.wait(), 15)
                         await asyncio.wait_for(speaker_done.wait(), 30)
                         await send(*speakers.ready(), event)
                         return
-                    await send(event, *speakers.ready())
+                    await send(event, *monitor_hits_to_send, *speakers.ready())
                     if translator is not None:
                         await asyncio.wait_for(translation_queue.put(event), 5)
 
@@ -292,8 +442,13 @@ async def handle_stream(websocket: WebSocket):
                 speaker_task.cancel()
                 translation_task.cancel()
                 tts_task.cancel()
+                monitor_task.cancel()
                 await asyncio.gather(
-                    speaker_task, translation_task, tts_task, return_exceptions=True
+                    speaker_task,
+                    translation_task,
+                    tts_task,
+                    monitor_task,
+                    return_exceptions=True,
                 )
     except WebSocketDisconnect:
         pass

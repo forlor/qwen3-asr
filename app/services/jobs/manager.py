@@ -448,6 +448,7 @@ class AsyncJobManager:
                 payload, _, _ = await run_post_asr_pipeline(
                     asr_payload=asr_payload,
                     asr_elapsed_ms=asr_elapsed_ms,
+                    audio_path=job.input_path,
                     enable_translation=bool(pipeline_cfg.get("enable_translation", False)),
                     translation_direction=str(
                         pipeline_cfg.get("translation_direction") or "auto"
@@ -466,6 +467,17 @@ class AsyncJobManager:
                         pipeline_cfg.get("tts_auto_prosody", False)
                     ),
                     tts_response_format=tts_fmt,
+                    enable_monitor=bool(pipeline_cfg.get("enable_monitor", False)),
+                    monitor_enable_jev=bool(pipeline_cfg.get("monitor_enable_jev", True)),
+                    monitor_enable_llm_review=bool(
+                        pipeline_cfg.get("monitor_enable_llm_review", False)
+                    ),
+                    monitor_alert_threshold=str(
+                        pipeline_cfg.get("monitor_alert_threshold") or "medium"
+                    ),
+                    monitor_webhook_url=pipeline_cfg.get("monitor_webhook_url"),
+                    monitor_source="offline",
+                    monitor_job_id=job_id,
                     audio_output_path=audio_out_path,
                     audio_url=f"/v1/pipeline/jobs/{job_id}/audio" if enable_tts else None,
                     include_audio_base64=False,

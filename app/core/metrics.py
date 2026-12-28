@@ -32,6 +32,16 @@ class MetricsRegistry:
         self.tts_chars_total: int = 0
         # Voice extraction metrics
         self.voice_extract_total: int = 0
+        # Jev decision metrics
+        self.jev_success_total: int = 0
+        self.jev_error_total: int = 0
+        self.jev_latency_ms_sum: float = 0.0
+        # Intelligent monitoring metrics
+        self.monitor_analyze_total: int = 0
+        self.monitor_alerts_total: int = 0
+        self.monitor_keyword_hits_total: int = 0
+        self.monitor_webhooks_delivered_total: int = 0
+        self.monitor_webhooks_failed_total: int = 0
 
     def inc_http_request(self) -> None:
         with self._lock:
@@ -106,6 +116,38 @@ class MetricsRegistry:
         with self._lock:
             self.voice_extract_total += 1
 
+    def record_jev(self, *, status: str, elapsed_ms: float) -> None:
+        with self._lock:
+            if status == "success":
+                self.jev_success_total += 1
+            else:
+                self.jev_error_total += 1
+            if elapsed_ms > 0:
+                self.jev_latency_ms_sum += float(elapsed_ms)
+
+    def inc_monitor_analyze(self) -> None:
+        with self._lock:
+            self.monitor_analyze_total += 1
+
+    def inc_monitor_alert(self, count: int = 1) -> None:
+        if count <= 0:
+            return
+        with self._lock:
+            self.monitor_alerts_total += int(count)
+
+    def inc_monitor_keyword_hits(self, count: int = 1) -> None:
+        if count <= 0:
+            return
+        with self._lock:
+            self.monitor_keyword_hits_total += int(count)
+
+    def record_monitor_webhook(self, *, delivered: bool) -> None:
+        with self._lock:
+            if delivered:
+                self.monitor_webhooks_delivered_total += 1
+            else:
+                self.monitor_webhooks_failed_total += 1
+
     def snapshot(
         self,
         *,
@@ -133,6 +175,10 @@ class MetricsRegistry:
                 if self.tts_ttfa_count > 0
                 else 0.0
             )
+            jev_total = self.jev_success_total + self.jev_error_total
+            avg_jev_ms = (
+                self.jev_latency_ms_sum / jev_total if jev_total > 0 else 0.0
+            )
             return {
                 "http_requests_total": self.http_requests_total,
                 "offline_success_total": self.offline_success_total,
@@ -157,6 +203,14 @@ class MetricsRegistry:
                 "tts_ttfa_ms_avg": round(avg_tts_ttfa, 2),
                 "tts_chars_total": self.tts_chars_total,
                 "voice_extract_total": self.voice_extract_total,
+                "jev_success_total": self.jev_success_total,
+                "jev_error_total": self.jev_error_total,
+                "jev_latency_ms_avg": round(avg_jev_ms, 2),
+                "monitor_analyze_total": self.monitor_analyze_total,
+                "monitor_alerts_total": self.monitor_alerts_total,
+                "monitor_keyword_hits_total": self.monitor_keyword_hits_total,
+                "monitor_webhooks_delivered_total": self.monitor_webhooks_delivered_total,
+                "monitor_webhooks_failed_total": self.monitor_webhooks_failed_total,
                 "jobs": job_stats or {},
             }
 
@@ -234,6 +288,26 @@ class MetricsRegistry:
                 "# HELP asr_voice_extract_total Total dialogue voice extraction calls.",
                 "# TYPE asr_voice_extract_total counter",
                 f"asr_voice_extract_total {snap['voice_extract_total']}",
+                "# HELP asr_jev_requests_total Total Jev audio decision requests by status.",
+                "# TYPE asr_jev_requests_total counter",
+                f'asr_jev_requests_total{{status="success"}} {snap["jev_success_total"]}',
+                f'asr_jev_requests_total{{status="error"}} {snap["jev_error_total"]}',
+                "# HELP asr_jev_latency_ms_avg Average Jev decision latency in ms.",
+                "# TYPE asr_jev_latency_ms_avg gauge",
+                f"asr_jev_latency_ms_avg {snap['jev_latency_ms_avg']}",
+                "# HELP asr_monitor_analyze_total Total offline/standalone monitor analyses.",
+                "# TYPE asr_monitor_analyze_total counter",
+                f"asr_monitor_analyze_total {snap['monitor_analyze_total']}",
+                "# HELP asr_monitor_alerts_total Total triggered monitoring risk alerts.",
+                "# TYPE asr_monitor_alerts_total counter",
+                f"asr_monitor_alerts_total {snap['monitor_alerts_total']}",
+                "# HELP asr_monitor_keyword_hits_total Total sensitive keyword hits detected.",
+                "# TYPE asr_monitor_keyword_hits_total counter",
+                f"asr_monitor_keyword_hits_total {snap['monitor_keyword_hits_total']}",
+                "# HELP asr_monitor_webhooks_total Total alert webhook dispatch outcomes.",
+                "# TYPE asr_monitor_webhooks_total counter",
+                f'asr_monitor_webhooks_total{{status="delivered"}} {snap["monitor_webhooks_delivered_total"]}',
+                f'asr_monitor_webhooks_total{{status="failed"}} {snap["monitor_webhooks_failed_total"]}',
             ]
         )
         return "\n".join(lines) + "\n"
