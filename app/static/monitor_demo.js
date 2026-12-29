@@ -1,14 +1,14 @@
 import { FileRealtimeStreamer, MicStreamer } from './audio-streamer.js';
+import { createApiContext } from './helpers.js';
+import { mountPipelineTab } from './pipeline.js';
+import { mountToolsTab, mountTranslateTab } from './tools.js';
+import { mountTtsTab, mountVoicesTab } from './tts-voices.js';
 import { MonitorDashboardUI, fmtSec, setConnDot, setStatus } from './ui.js';
 
 const $ = (id) => document.getElementById(id);
 const BASE = location.pathname.replace(/\/monitor-demo\/?$/, '');
-const apiUrl = (path) => `${BASE}${path.startsWith('/') ? path : `/${path}`}`;
-const hasApiKey = () => Boolean($('cfgApiKey').value.trim());
-const authHeaders = (extra = {}) => {
-  const key = $('cfgApiKey').value.trim();
-  return key ? { ...extra, Authorization: `Bearer ${key}` } : { ...extra };
-};
+const ctx = createApiContext({ base: BASE, getApiKey: () => $('cfgApiKey').value.trim() });
+const { apiUrl, authHeaders, hasApiKey } = ctx;
 
 const DEMO_SCRIPTS = {
   risk: {
@@ -129,6 +129,10 @@ async function handleWsEvent(ev) {
     ui.applyCorrectedText(ev.utterance, ev.text, ev.raw_text);
     return;
   }
+  if ((ev.type === 'translation_delta' || ev.type === 'translation_final') && ev.utterance !== undefined) {
+    ui.setTranslation(ev.utterance, ev.translated_text, ev.final);
+    return;
+  }
   if (ev.type === 'sensitive_hit') { ui.addSensitiveHits(ev.utterance, ev.hits); return; }
   if (ev.type === 'jev_decision') { ui.updateJevAndAcoustics(ev); return; }
   if (ev.type === 'risk_alert' && ev.alert) { ui.addAlertCard(ev.alert); return; }
@@ -159,10 +163,12 @@ async function startSession() {
   connectTimer = setTimeout(() => cleanupSession('WebSocket 连接超时，请检查服务状态。', true), 15000);
   ws.onopen = () => {
     const hotwords = $('cfgHotwords').value.trim();
+    const useTrans = Boolean($('cfgTranslate')?.checked);
     ws.send(JSON.stringify({
       context: 'Languages: zh',
       ...(hotwords ? { hotwords } : {}),
       text_correction: { enabled: Boolean($('cfgCorrect')?.checked) },
+      ...(useTrans ? { translation: { enabled: true, direction: $('cfgTranslateDir')?.value || 'auto' } } : {}),
       monitor: {
         enabled: true,
         scene: $('cfgScene').value,
@@ -329,9 +335,37 @@ $('btnAddKw').onclick = async () => {
     setStatus(`添加敏感词失败：${err.message}`, true);
   }
 };
+const pipelineMod = mountPipelineTab($('viewPipeline'), ctx);
+const ttsMod = mountTtsTab($('viewTts'), ctx);
+const syncAllVoices = () => {
+  pipelineMod.refreshVoices();
+  ttsMod.refreshVoices();
+  refreshServerStatus();
+};
+const voicesMod = mountVoicesTab($('viewVoices'), ctx, { onVoicesChanged: syncAllVoices });
+const translateMod = mountTranslateTab($('viewTranslate'), ctx);
+const toolsMod = mountToolsTab($('viewTools'), ctx);
+
+for (const tabBtn of document.querySelectorAll('.mod-tab')) {
+  tabBtn.onclick = () => {
+    const viewId = tabBtn.dataset.view;
+    for (const b of document.querySelectorAll('.mod-tab')) b.classList.toggle('active', b === tabBtn);
+    for (const v of ['viewRealtime', 'viewPipeline', 'viewTts', 'viewVoices', 'viewTranslate', 'viewTools']) {
+      $(v).classList.toggle('hidden', v !== viewId);
+    }
+    if (viewId === 'viewPipeline') { pipelineMod.refreshVoices(); pipelineMod.refreshJobs(); }
+    else if (viewId === 'viewTts') ttsMod.refreshVoices();
+    else if (viewId === 'viewVoices') voicesMod.loadList();
+    else if (viewId === 'viewTools') toolsMod.loadInitial();
+  };
+}
+
 window.addEventListener('pagehide', () => {
   if (preparedFile?.revoke) preparedFile.revoke();
   ui.revokeBlobUrls();
+  pipelineMod.cleanup();
+  translateMod.cleanup();
+  ctx.revokeAll();
   cleanupSession();
 });
 refreshServerStatus();

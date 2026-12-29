@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, File, Request, UploadFile
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from starlette.background import BackgroundTask
 
 from app.core.exceptions import AuthenticationException
@@ -24,6 +24,18 @@ router = APIRouter(tags=["Monitor Demo"])
 STATIC_DIR = Path(__file__).resolve().parents[2] / "static"
 
 
+_DEMO_ASSETS: dict[str, tuple[str, str]] = {
+    "app.css": ("monitor_demo.css", "text/css"),
+    "audio-streamer.js": ("monitor_audio_streamer.js", "text/javascript"),
+    "ui.js": ("monitor_demo_ui.js", "text/javascript"),
+    "app.js": ("monitor_demo.js", "text/javascript"),
+    "helpers.js": ("monitor_demo_helpers.js", "text/javascript"),
+    "pipeline.js": ("monitor_demo_pipeline.js", "text/javascript"),
+    "tts-voices.js": ("monitor_demo_tts_voices.js", "text/javascript"),
+    "tools.js": ("monitor_demo_tools.js", "text/javascript"),
+}
+
+
 @router.get("/monitor-demo/", include_in_schema=False)
 async def monitor_demo_slash_redirect():
     return RedirectResponse(url="../monitor-demo", status_code=307)
@@ -34,26 +46,13 @@ async def monitor_demo_page():
     return FileResponse(STATIC_DIR / "monitor_demo.html", media_type="text/html")
 
 
-@router.get("/monitor-demo/app.css", include_in_schema=False)
-async def monitor_demo_css():
-    return FileResponse(STATIC_DIR / "monitor_demo.css", media_type="text/css")
-
-
-@router.get("/monitor-demo/audio-streamer.js", include_in_schema=False)
-async def monitor_demo_audio_streamer():
-    return FileResponse(
-        STATIC_DIR / "monitor_audio_streamer.js", media_type="text/javascript"
-    )
-
-
-@router.get("/monitor-demo/ui.js", include_in_schema=False)
-async def monitor_demo_ui_js():
-    return FileResponse(STATIC_DIR / "monitor_demo_ui.js", media_type="text/javascript")
-
-
-@router.get("/monitor-demo/app.js", include_in_schema=False)
-async def monitor_demo_js():
-    return FileResponse(STATIC_DIR / "monitor_demo.js", media_type="text/javascript")
+@router.get("/monitor-demo/{asset_name}", include_in_schema=False)
+async def monitor_demo_asset(asset_name: str):
+    spec = _DEMO_ASSETS.get(asset_name)
+    if spec is None:
+        return JSONResponse({"detail": "Demo asset not found"}, status_code=404)
+    filename, media_type = spec
+    return FileResponse(STATIC_DIR / filename, media_type=media_type)
 
 
 @router.post("/monitor-demo/transcode-wav", include_in_schema=False)

@@ -128,7 +128,7 @@ export class MonitorDashboardUI {
       const el = document.createElement('div');
       el.className = 'utt-line';
       box.appendChild(el);
-      this.utterances.set(uttIdx, { text: '', speaker: '', el });
+      this.utterances.set(uttIdx, { text: '', speaker: '', trans: '', transFinal: false, el });
     }
     return this.utterances.get(uttIdx);
   }
@@ -168,6 +168,20 @@ export class MonitorDashboardUI {
       if (entry.rawText) tag.title = `原转写：${entry.rawText}`;
       line.appendChild(tag);
     }
+    if (entry.trans) {
+      const tr = document.createElement('div');
+      tr.className = 'utt-trans';
+      tr.textContent = entry.transFinal ? entry.trans : `${entry.trans} …`;
+      line.appendChild(tr);
+    }
+  }
+
+  setTranslation(uttIdx, text, isFinal) {
+    const u = this._ensureUtterance(uttIdx);
+    u.trans = text || '';
+    u.transFinal = Boolean(isFinal);
+    this._renderUtterance(uttIdx);
+    $('transcriptBox').scrollTop = $('transcriptBox').scrollHeight;
   }
 
   applyCorrectedText(uttIdx, text, rawText) {
@@ -336,8 +350,16 @@ export class MonitorDashboardUI {
     $('pillAsr').className = `pill ${st.loaded_models?.length ? 'ok' : 'warn'}`;
     $('pillJev').textContent = `Jev: ${st.jev_ready ? '就绪' : '未启用'}`;
     $('pillJev').className = `pill ${st.jev_ready ? 'ok' : 'warn'}`;
-    $('pillLlm').textContent = `LLM复核: ${st.translation_configured ? st.translation_model : '未配置'}`;
+    if ($('pillTts')) {
+      $('pillTts').textContent = `TTS: ${st.tts_ready ? '就绪' : '未启用'}`;
+      $('pillTts').className = `pill ${st.tts_ready ? 'ok' : 'warn'}`;
+    }
+    $('pillLlm').textContent = `LLM: ${st.translation_configured ? st.translation_model : '未配置'}`;
     $('pillLlm').className = `pill ${st.translation_configured ? 'ok' : 'warn'}`;
+    if ($('pillVoices')) {
+      $('pillVoices').textContent = `音色: ${st.voices_count ?? 0} 个`;
+      $('pillVoices').className = 'pill ok';
+    }
     $('pillKw').textContent = `词库: ${st.monitor_keywords_count ?? 0} 条`;
     $('pillKw').className = 'pill ok';
   }

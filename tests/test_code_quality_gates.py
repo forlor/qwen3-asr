@@ -422,10 +422,16 @@ def test_monitor_demo_routes_offline_and_xss_hygiene():
             ("/monitor-demo/audio-streamer.js", "text/javascript"),
             ("/monitor-demo/ui.js", "text/javascript"),
             ("/monitor-demo/app.js", "text/javascript"),
+            ("/monitor-demo/helpers.js", "text/javascript"),
+            ("/monitor-demo/pipeline.js", "text/javascript"),
+            ("/monitor-demo/tts-voices.js", "text/javascript"),
+            ("/monitor-demo/tools.js", "text/javascript"),
         ]:
             resp = client.get(route)
             assert resp.status_code == 200
             assert ctype in resp.headers["content-type"]
+
+        assert client.get("/monitor-demo/nonexistent.js").status_code == 404
 
     forbidden_external = ("https://cdn", "http://cdn", "fonts.googleapis.com", "unpkg.com", "jsdelivr.net")
     for rel in (
@@ -434,6 +440,10 @@ def test_monitor_demo_routes_offline_and_xss_hygiene():
         "app/static/monitor_audio_streamer.js",
         "app/static/monitor_demo_ui.js",
         "app/static/monitor_demo.js",
+        "app/static/monitor_demo_helpers.js",
+        "app/static/monitor_demo_pipeline.js",
+        "app/static/monitor_demo_tts_voices.js",
+        "app/static/monitor_demo_tools.js",
     ):
         text = Path(rel).read_text(encoding="utf-8")
         assert len(text.splitlines()) <= 450, f"{rel} exceeds 450 lines"

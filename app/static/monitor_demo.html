@@ -19,9 +19,12 @@
       <div class="status-pills" id="statusPills">
         <span class="pill" id="pillAsr">ASR: 检测中</span>
         <span class="pill" id="pillJev">Jev: 检测中</span>
-        <span class="pill" id="pillLlm">LLM复核: 检测中</span>
+        <span class="pill" id="pillTts">TTS: 检测中</span>
+        <span class="pill" id="pillLlm">LLM: 检测中</span>
+        <span class="pill" id="pillVoices">音色: --</span>
         <span class="pill" id="pillKw">词库: --</span>
       </div>
+      <input id="cfgApiKey" class="topbar-key" type="password" autocomplete="off" placeholder="API Key（未开鉴权留空）">
       <nav class="nav-links">
         <a href="./realtime" target="_blank">纯实时转写</a>
         <a href="./docs" target="_blank">API文档</a>
@@ -29,7 +32,16 @@
     </div>
   </header>
 
-  <main class="workspace">
+  <nav class="module-tabs" id="moduleTabs" role="tablist">
+    <button type="button" class="mod-tab active" data-view="viewRealtime">1. 实时监测 · 转写 · 翻译</button>
+    <button type="button" class="mod-tab" data-view="viewPipeline">2. 离线 / 异步组合流水线</button>
+    <button type="button" class="mod-tab" data-view="viewTts">3. TTS 合成 & 音色克隆</button>
+    <button type="button" class="mod-tab" data-view="viewVoices">4. 谈话音色提取 & 音色库</button>
+    <button type="button" class="mod-tab" data-view="viewTranslate">5. 中英互译 (流式/批量)</button>
+    <button type="button" class="mod-tab" data-view="viewTools">6. Jev 独立研判 · 词库 · 预警</button>
+  </nav>
+
+  <main id="viewRealtime" class="workspace">
     <!-- 左栏：采集控制 + 实时转写与敏感词高亮 -->
     <section class="panel left-panel">
       <div class="tabs" role="tablist">
@@ -99,6 +111,14 @@
           <label class="chk"><input type="checkbox" id="cfgPinyin" checked> 同音模糊词匹配</label>
           <label class="chk"><input type="checkbox" id="cfgLlm" checked> 大模型语境复核去误报</label>
           <label class="chk"><input type="checkbox" id="cfgCorrect"> 大模型上下文语义纠错</label>
+          <label class="chk"><input type="checkbox" id="cfgTranslate"> 开启实时中英互译</label>
+          <label class="field">实时翻译方向
+            <select id="cfgTranslateDir">
+              <option value="auto" selected>auto 自动中英</option>
+              <option value="zh2en">zh2en 中→英</option>
+              <option value="en2zh">en2zh 英→中</option>
+            </select>
+          </label>
           <label class="field">监控场景
             <select id="cfgScene">
               <option value="general" selected>通用监管场景</option>
@@ -122,9 +142,6 @@
               <option value="high">High (高及以上)</option>
               <option value="critical">Critical (仅极高)</option>
             </select>
-          </label>
-          <label class="field">API Key（可选）
-            <input id="cfgApiKey" type="password" autocomplete="off" placeholder="未开启鉴权留空">
           </label>
         </div>
         <label class="field hotwords-field">ASR 专用热词（逗号分隔，仅填人名/罕见专有词；留空按监控场景自动适配）
@@ -211,6 +228,12 @@
       </div>
     </section>
   </main>
+
+  <section id="viewPipeline" class="tab-view hidden"></section>
+  <section id="viewTts" class="tab-view hidden"></section>
+  <section id="viewVoices" class="tab-view hidden"></section>
+  <section id="viewTranslate" class="tab-view hidden"></section>
+  <section id="viewTools" class="tab-view hidden"></section>
 
   <script type="module" src="./monitor-demo/app.js"></script>
 </body>
