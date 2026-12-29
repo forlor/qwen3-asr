@@ -1,9 +1,9 @@
-import { FileRealtimeStreamer, MicStreamer } from './audio-streamer.js';
-import { createApiContext } from './helpers.js';
-import { mountPipelineTab } from './pipeline.js';
-import { mountToolsTab, mountTranslateTab } from './tools.js';
-import { mountTtsTab, mountVoicesTab } from './tts-voices.js';
-import { MonitorDashboardUI, fmtSec, setConnDot, setStatus } from './ui.js';
+import { FileRealtimeStreamer, MicStreamer } from './audio-streamer.js?v=2';
+import { createApiContext } from './helpers.js?v=2';
+import { mountPipelineTab } from './pipeline.js?v=2';
+import { mountToolsTab, mountTranslateTab } from './tools.js?v=2';
+import { mountTtsTab, mountVoicesTab } from './tts-voices.js?v=2';
+import { MonitorDashboardUI, fmtSec, setConnDot, setStatus } from './ui.js?v=2';
 
 const $ = (id) => document.getElementById(id);
 const BASE = location.pathname.replace(/\/monitor-demo\/?$/, '');

@@ -34,6 +34,7 @@ _DEMO_ASSETS: dict[str, tuple[str, str]] = {
     "tts-voices.js": ("monitor_demo_tts_voices.js", "text/javascript"),
     "tools.js": ("monitor_demo_tools.js", "text/javascript"),
 }
+_NO_CACHE_HEADERS: dict[str, str] = {"Cache-Control": "no-cache, must-revalidate"}
 
 
 @router.get("/monitor-demo/", include_in_schema=False)
@@ -43,7 +44,11 @@ async def monitor_demo_slash_redirect():
 
 @router.get("/monitor-demo", include_in_schema=False)
 async def monitor_demo_page():
-    return FileResponse(STATIC_DIR / "monitor_demo.html", media_type="text/html")
+    return FileResponse(
+        STATIC_DIR / "monitor_demo.html",
+        media_type="text/html",
+        headers=_NO_CACHE_HEADERS,
+    )
 
 
 @router.get("/monitor-demo/{asset_name}", include_in_schema=False)
@@ -52,7 +57,9 @@ async def monitor_demo_asset(asset_name: str):
     if spec is None:
         return JSONResponse({"detail": "Demo asset not found"}, status_code=404)
     filename, media_type = spec
-    return FileResponse(STATIC_DIR / filename, media_type=media_type)
+    return FileResponse(
+        STATIC_DIR / filename, media_type=media_type, headers=_NO_CACHE_HEADERS
+    )
 
 
 @router.post("/monitor-demo/transcode-wav", include_in_schema=False)

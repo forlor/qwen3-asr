@@ -411,6 +411,7 @@ def test_monitor_demo_routes_offline_and_xss_hygiene():
         r_html = client.get("/monitor-demo")
         assert r_html.status_code == 200
         assert "text/html" in r_html.headers["content-type"]
+        assert "no-cache" in r_html.headers.get("cache-control", "")
         assert "智能语音实时监测与风险研判台" in r_html.text
 
         r_slash = client.get("/monitor-demo/", follow_redirects=False)
@@ -430,6 +431,7 @@ def test_monitor_demo_routes_offline_and_xss_hygiene():
             resp = client.get(route)
             assert resp.status_code == 200
             assert ctype in resp.headers["content-type"]
+            assert "no-cache" in resp.headers.get("cache-control", "")
 
         assert client.get("/monitor-demo/nonexistent.js").status_code == 404
 
