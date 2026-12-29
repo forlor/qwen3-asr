@@ -47,6 +47,21 @@ class ConfirmExtractionRequest(BaseModel):
     )
 
 
+class UpdateVoiceRequest(BaseModel):
+    name: Optional[str] = Field(
+        default=None, min_length=1, max_length=120, description="可选修改音色名称"
+    )
+    role: Optional[str] = Field(
+        default=None, description="可选修改角色标签: inmate | officer | custom"
+    )
+    prompt_text: Optional[str] = Field(
+        default=None, max_length=1000, description="可选修正参考音频文本（与录音逐字一致可减少杂音）"
+    )
+    clean_audio: bool = Field(
+        default=False, description="是否对已入库的旧参考音频执行幂等净化（去嗡声+降噪+归一化）"
+    )
+
+
 @router.post(
     "",
     status_code=201,
@@ -315,6 +330,35 @@ async def get_voice_sample(request: Request, voice_id: str):
             status_code=404,
         )
     return FileResponse(record.sample_path, media_type="audio/wav")
+
+
+@router.patch("/{voice_id}", summary="编辑音色信息/参考文本或净化已有参考音频")
+async def update_voice(request: Request, voice_id: str, body: UpdateVoiceRequest):
+    valid, _ = validate_token(request)
+    if not valid:
+        return _auth_error()
+
+    try:
+        record = await get_voice_service().update_voice(
+            voice_id,
+            name=body.name,
+            role=body.role,
+            prompt_text=body.prompt_text,
+            clean_audio=body.clean_audio,
+        )
+        return record.to_public_dict()
+    except APIException as exc:
+        return JSONResponse(
+            content=exc.to_dict(), status_code=get_http_status_code(exc.status_code)
+        )
+    except Exception as exc:
+        logger.exception("Failed to update voice %s", voice_id)
+        return JSONResponse(
+            content=create_error_response(
+                error_code="DEFAULT_SERVER_ERROR", message=str(exc)
+            ),
+            status_code=500,
+        )
 
 
 @router.delete("/{voice_id}", summary="删除音色及其参考音频文件")

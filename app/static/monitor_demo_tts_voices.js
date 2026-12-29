@@ -2,7 +2,7 @@
  * Tab 3 (TTS & Zero-Shot Clone) & Tab 4 (Voice Library + Dual-Speaker Extraction).
  */
 
-import { cnLabel, el, EXTRACT_STATUS_CN, fmtTs, ROLE_CN, setBanner } from './helpers.js?v=3';
+import { cnLabel, el, EXTRACT_STATUS_CN, fmtTs, ROLE_CN, setBanner } from './helpers.js?v=4';
 
 export function mountTtsTab(root, ctx) {
   root.textContent = '';
@@ -147,6 +147,7 @@ export function mountVoicesTab(root, ctx, { onVoicesChanged }) {
   const regPrompt = el('input', { type: 'text', placeholder: '可选参考文本（留空自动识别）' });
   const btnReg = el('button', { type: 'button', className: 'btn secondary', textContent: '注册单人音色 (/v1/voices)' });
 
+  const listStatus = el('div', { className: 'status-line', textContent: '支持修正参考文本（提高零样本清晰度）或一键净化旧音频底噪' });
   const listBox = el('div', { className: 'seg-list' });
   const btnRefresh = el('button', { type: 'button', className: 'btn ghost small', textContent: '刷新列表' });
 
@@ -161,7 +162,55 @@ export function mountVoicesTab(root, ctx, { onVoicesChanged }) {
       }
       for (const v of voices) {
         const audio = el('audio', { controls: true, preload: 'none' });
-        ctx.attachAuthAudio(audio, `/v1/voices/${v.voice_id}/sample`);
+        const cacheTag = Math.floor(v.updated_at || Date.now());
+        ctx.attachAuthAudio(audio, `/v1/voices/${v.voice_id}/sample?t=${cacheTag}`);
+        const cleaned = Boolean(v.metadata?.audio_cleaned);
+        const promptInput = el('input', {
+          type: 'text',
+          value: v.prompt_text || '',
+          placeholder: '参考音频文本（与录音逐字一致可显著减少杂音）',
+        });
+        const savePromptBtn = el('button', {
+          type: 'button', className: 'btn secondary small', textContent: '保存文本',
+          onclick: async () => {
+            savePromptBtn.disabled = true;
+            try {
+              await ctx.fetchJson(`/v1/voices/${v.voice_id}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ prompt_text: promptInput.value.trim() }),
+              });
+              setBanner(listStatus, `✅ 已更新「${v.name}」的参考文本`);
+              await loadList();
+              onVoicesChanged?.();
+            } catch (e) {
+              setBanner(listStatus, `保存失败：${e.message}`, true);
+              savePromptBtn.disabled = false;
+            }
+          },
+        });
+        const cleanBtn = el('button', {
+          type: 'button',
+          className: 'btn secondary small',
+          textContent: cleaned ? '已净化' : '净化参考音',
+          disabled: cleaned,
+          onclick: async () => {
+            cleanBtn.disabled = true;
+            try {
+              await ctx.fetchJson(`/v1/voices/${v.voice_id}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ clean_audio: true }),
+              });
+              setBanner(listStatus, `✅ 已净化「${v.name}」参考音频（去嗡声+降噪+归一化）`);
+              await loadList();
+              onVoicesChanged?.();
+            } catch (e) {
+              setBanner(listStatus, `净化失败：${e.message}`, true);
+              cleanBtn.disabled = false;
+            }
+          },
+        });
         const delBtn = el('button', {
           type: 'button', className: 'btn ghost small', textContent: '删除',
           onclick: async () => {
@@ -174,10 +223,11 @@ export function mountVoicesTab(root, ctx, { onVoicesChanged }) {
           el('div', { className: 'kv-row' },
             el('strong', { textContent: `${v.name} ` }),
             el('span', { className: 'pill ok', textContent: cnLabel(ROLE_CN, v.role || 'custom') }),
+            cleaned ? el('span', { className: 'pill ok', textContent: '已净化' }) : null,
             el('span', { className: 'muted', textContent: `${v.voice_id.slice(0, 10)} · ${fmtTs(v.created_at)}` }),
           ),
-          v.prompt_text ? el('div', { className: 'muted', textContent: `参考文本：${v.prompt_text}` }) : null,
-          el('div', { className: 'alert-actions' }, audio, delBtn),
+          el('div', { className: 'quick-kw-bar' }, promptInput, savePromptBtn),
+          el('div', { className: 'alert-actions' }, audio, cleanBtn, delBtn),
         ));
       }
     } catch {}
@@ -297,7 +347,8 @@ export function mountVoicesTab(root, ctx, { onVoicesChanged }) {
       btnReg,
     ),
     el('section', { className: 'panel' },
-      el('div', { className: 'section-head' }, el('h2', { textContent: '已入库音色试听与管理（GET/DELETE /v1/voices）' }), btnRefresh),
+      el('div', { className: 'section-head' }, el('h2', { textContent: '已入库音色试听与管理（GET/PATCH/DELETE /v1/voices）' }), btnRefresh),
+      listStatus,
       listBox,
     ),
   ));

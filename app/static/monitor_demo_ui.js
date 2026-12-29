@@ -11,7 +11,7 @@ import {
   SCENE_ACOUSTIC_CN,
   TRIGGER_CN,
   cnLabel,
-} from './helpers.js?v=3';
+} from './helpers.js?v=4';
 
 const $ = (id) => document.getElementById(id);
 

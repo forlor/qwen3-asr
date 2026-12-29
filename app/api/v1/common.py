@@ -89,14 +89,20 @@ def parse_json_dict(raw: Optional[str], *, field_name: str = "metadata") -> dict
 
 
 def prepare_prompt_wav_24k(src_path: str) -> str:
-    """Decode any uploaded prompt audio to a clean 24kHz mono PCM16 WAV for CosyVoice3."""
-    import librosa
-    import soundfile as sf
+    """Decode and purify any uploaded prompt audio into a 24kHz mono PCM16 WAV."""
+    from app.services.voices.audio_clean import write_clean_prompt_wav_24k
 
-    audio, _ = librosa.load(src_path, sr=24000, mono=True)
     with tempfile.NamedTemporaryFile(
         delete=False, suffix=".wav", dir=os.path.dirname(src_path) or None
     ) as tmp:
         out_path = tmp.name
-    sf.write(out_path, audio, 24000, subtype="PCM_16")
-    return out_path
+    try:
+        write_clean_prompt_wav_24k(src_path, out_path, denoise=True)
+        return out_path
+    except Exception:
+        if os.path.exists(out_path):
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
+        raise

@@ -290,6 +290,58 @@ class SQLiteVoiceStore:
             row = self._conn.execute("SELECT COUNT(*) AS cnt FROM voices").fetchone()
             return int(row["cnt"]) if row is not None else 0
 
+    def update_voice(
+        self,
+        voice_id: str,
+        *,
+        name: Optional[str] = None,
+        role: Optional[str] = None,
+        prompt_text: Optional[str] = None,
+        duration_sec: Optional[float] = None,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> Optional[VoiceRecord]:
+        updates: list[str] = []
+        params: list[Any] = []
+        if name is not None:
+            updates.append("name = ?")
+            params.append(name)
+        if role is not None:
+            updates.append("role = ?")
+            params.append(role)
+        if prompt_text is not None:
+            updates.append("prompt_text = ?")
+            params.append(prompt_text)
+        if duration_sec is not None:
+            updates.append("duration_sec = ?")
+            params.append(float(duration_sec))
+        if metadata is not None:
+            updates.append("metadata_json = ?")
+            params.append(json.dumps(metadata, ensure_ascii=False))
+        if not updates:
+            return self.get_voice(voice_id)
+
+        updates.append("updated_at = ?")
+        params.append(time.time())
+        params.append(voice_id)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                cur = self._conn.execute(
+                    f"UPDATE voices SET {', '.join(updates)} WHERE voice_id = ?",
+                    tuple(params),
+                )
+                if cur.rowcount == 0:
+                    self._conn.execute("ROLLBACK;")
+                    return None
+                self._conn.execute("COMMIT;")
+            except BaseException:
+                self._conn.execute("ROLLBACK;")
+                raise
+            row = self._conn.execute(
+                "SELECT * FROM voices WHERE voice_id = ?", (voice_id,)
+            ).fetchone()
+            return _row_to_voice(row) if row is not None else None
+
     def create_extraction(
         self,
         *,

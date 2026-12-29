@@ -11,6 +11,8 @@ import wave
 from collections.abc import AsyncIterator
 from typing import Optional
 
+import numpy as np
+
 from app.core.config import settings
 from app.core.exceptions import DefaultServerErrorException, InvalidParameterException
 from app.core.metrics import get_metrics
@@ -21,6 +23,37 @@ from .prosody import annotate_inline_prosody, balance_strong_tags_across_chunks
 logger = logging.getLogger(__name__)
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？.!?\n;；])")
+
+
+def _silence_pcm16(sample_rate: int, duration_ms: float) -> bytes:
+    """Generate mono 16-bit LE silence frames for smooth inter-sentence pauses."""
+    samples = max(0, int(round(sample_rate * duration_ms / 1000.0)))
+    return b"\x00\x00" * samples
+
+
+def _apply_edge_fade_pcm16(
+    pcm: bytes,
+    sample_rate: int,
+    fade_ms: float = 8.0,
+    *,
+    fade_in: bool = True,
+    fade_out: bool = True,
+) -> bytes:
+    """Apply short linear fade-in/out on int16 LE PCM to eliminate click/pop artifacts."""
+    usable = len(pcm) - (len(pcm) % 2)
+    if usable <= 0:
+        return b""
+    samples = np.frombuffer(pcm[:usable], dtype="<i2").astype(np.float32)
+    fade_samples = min(int(round(sample_rate * fade_ms / 1000.0)), len(samples) // 2)
+    if fade_samples <= 1:
+        return pcm[:usable]
+    if fade_in:
+        ramp_in = np.linspace(0.0, 1.0, fade_samples, endpoint=False, dtype=np.float32)
+        samples[:fade_samples] *= ramp_in
+    if fade_out:
+        ramp_out = np.linspace(1.0, 0.0, fade_samples, endpoint=True, dtype=np.float32)
+        samples[-fade_samples:] *= ramp_out
+    return np.clip(np.round(samples), -32768.0, 32767.0).astype("<i2").tobytes()
 
 
 def _hard_split_clause(text: str, max_chars: int) -> list[str]:
@@ -38,7 +71,7 @@ def _hard_split_clause(text: str, max_chars: int) -> list[str]:
     return pieces
 
 
-def split_tts_sentences(text: str, max_chars: int = 120) -> list[str]:
+def split_tts_sentences(text: str, max_chars: int = 55) -> list[str]:
     """Split long input text into natural chunks so TTS streaming starts fast."""
     cleaned = (text or "").strip()
     if not cleaned:
@@ -171,6 +204,7 @@ class TTSService:
         instruct: str = "",
         speed: float = 1.0,
         auto_prosody: Optional[bool] = None,
+        engine_stream: bool = True,
     ) -> tuple[int, AsyncIterator[bytes]]:
         use_auto = (
             settings.TTS_AUTO_PROSODY_DEFAULT
@@ -196,31 +230,80 @@ class TTSService:
                 prompt_text=prompt_text,
                 instruct=instruct,
                 speed=speed,
-                stream=True,
+                stream=engine_stream,
             )
         except Exception:
             metrics.tts_request_end(status="error", chars=len(text))
             raise
 
+        async def _collect_faded(seg_iter: AsyncIterator[bytes]) -> bytes:
+            buf = bytearray()
+            async for chunk in seg_iter:
+                if chunk:
+                    buf.extend(chunk)
+            if not buf:
+                return b""
+            return _apply_edge_fade_pcm16(bytes(buf), sample_rate, fade_ms=8.0)
+
         async def _combined() -> AsyncIterator[bytes]:
             ttfa_ms: Optional[float] = None
             ok = False
             try:
-                async for chunk in first_iter:
-                    if ttfa_ms is None:
-                        ttfa_ms = (time.perf_counter() - started) * 1000.0
-                    yield chunk
-                for sentence in sentences[1:]:
-                    _, seg_iter = await self._client.stream_pcm(
-                        text=sentence,
-                        prompt_wav_path=prompt_wav_path,
-                        prompt_text=prompt_text,
-                        instruct=instruct,
-                        speed=speed,
-                        stream=True,
-                    )
-                    async for chunk in seg_iter:
-                        yield chunk
+                if not engine_stream:
+                    first_pcm = await _collect_faded(first_iter)
+                    ttfa_ms = (time.perf_counter() - started) * 1000.0
+                    emitted_prev = bool(first_pcm)
+                    if first_pcm:
+                        yield first_pcm
+                    for sentence in sentences[1:]:
+                        _, seg_iter = await self._client.stream_pcm(
+                            text=sentence,
+                            prompt_wav_path=prompt_wav_path,
+                            prompt_text=prompt_text,
+                            instruct=instruct,
+                            speed=speed,
+                            stream=False,
+                        )
+                        seg_pcm = await _collect_faded(seg_iter)
+                        if seg_pcm:
+                            if emitted_prev:
+                                yield _silence_pcm16(sample_rate, 120.0)
+                            yield seg_pcm
+                            emitted_prev = True
+                else:
+                    emitted_prev = False
+                    async for chunk in first_iter:
+                        if chunk:
+                            if ttfa_ms is None:
+                                ttfa_ms = (time.perf_counter() - started) * 1000.0
+                            emitted_prev = True
+                            yield chunk
+                    for sentence in sentences[1:]:
+                        _, seg_iter = await self._client.stream_pcm(
+                            text=sentence,
+                            prompt_wav_path=prompt_wav_path,
+                            prompt_text=prompt_text,
+                            instruct=instruct,
+                            speed=speed,
+                            stream=True,
+                        )
+                        first_seg_chunk = True
+                        async for chunk in seg_iter:
+                            if not chunk:
+                                continue
+                            if first_seg_chunk:
+                                if emitted_prev:
+                                    yield _silence_pcm16(sample_rate, 100.0)
+                                chunk = _apply_edge_fade_pcm16(
+                                    chunk,
+                                    sample_rate,
+                                    fade_ms=5.0,
+                                    fade_in=True,
+                                    fade_out=False,
+                                )
+                                first_seg_chunk = False
+                                emitted_prev = True
+                            yield chunk
                 ok = True
             finally:
                 metrics.tts_request_end(
@@ -254,6 +337,7 @@ class TTSService:
             instruct=instruct,
             speed=speed,
             auto_prosody=auto_prosody,
+            engine_stream=False,
         )
         pcm_buf = bytearray()
         async for chunk in stream:

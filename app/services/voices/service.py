@@ -34,6 +34,7 @@ from .extractor import (
     parse_channel_mapping,
     sanitize_filename_token,
 )
+from .audio_clean import write_clean_prompt_wav_24k
 from .store import SQLiteVoiceStore, VoiceExtractionRecord, VoiceRecord
 
 logger = logging.getLogger(__name__)
@@ -53,13 +54,13 @@ def _default_transcribe_clip(wav_path: str, language: str = "zh") -> str:
     return (punctuated[0] if punctuated else raw).strip()
 
 
-def _convert_to_24k_mono_wav(src_path: str, dst_path: str) -> float:
-    Path(dst_path).parent.mkdir(parents=True, exist_ok=True)
-    audio, _ = librosa.load(src_path, sr=24000, mono=True)
-    if audio.size == 0:
-        raise InvalidParameterException("Uploaded reference audio is empty")
-    sf.write(dst_path, audio, 24000, subtype="PCM_16")
-    return round(len(audio) / 24000.0, 3)
+def _convert_to_24k_mono_wav(
+    src_path: str, dst_path: str, *, denoise: bool = True
+) -> float:
+    try:
+        return write_clean_prompt_wav_24k(src_path, dst_path, denoise=denoise)
+    except ValueError as exc:
+        raise InvalidParameterException("Uploaded reference audio is empty") from exc
 
 
 def _run_segments_with_existing_diarization(
@@ -210,7 +211,12 @@ class VoiceService:
                     "Audio file is required to register a voice"
                 )
 
-            duration_sec = await run_sync(_convert_to_24k_mono_wav, in_path, dest_path)
+            duration_sec = await run_sync(
+                _convert_to_24k_mono_wav,
+                in_path,
+                dest_path,
+                denoise=(source_type != "dialogue_extract"),
+            )
             resolved_prompt = (prompt_text or "").strip()
             if not resolved_prompt:
                 try:
@@ -223,6 +229,8 @@ class VoiceService:
                     )
                     resolved_prompt = ""
 
+            reg_metadata = dict(metadata or {})
+            reg_metadata["audio_cleaned"] = True
             return self._store.create_voice(
                 voice_id=voice_id,
                 name=clean_name,
@@ -233,7 +241,7 @@ class VoiceService:
                 sample_path=dest_path,
                 duration_sec=duration_sec,
                 source_type=source_type,
-                metadata=metadata or {},
+                metadata=reg_metadata,
             )
         except Exception:
             cleanup_temp_file(dest_path)
@@ -241,6 +249,73 @@ class VoiceService:
         finally:
             if temp_upload:
                 cleanup_temp_file(temp_upload)
+
+    async def update_voice(
+        self,
+        voice_id: str,
+        *,
+        name: Optional[str] = None,
+        role: Optional[str] = None,
+        prompt_text: Optional[str] = None,
+        clean_audio: bool = False,
+    ) -> VoiceRecord:
+        """Update editable voice metadata/prompt_text and optionally purify stored WAV once."""
+        existing = self._store.get_voice(voice_id)
+        if existing is None:
+            raise NotFoundException(f"Voice not found: {voice_id}")
+
+        clean_name: Optional[str] = None
+        if name is not None:
+            clean_name = name.strip()
+            if not clean_name:
+                raise InvalidParameterException("Voice name cannot be empty")
+
+        clean_role: Optional[str] = None
+        if role is not None:
+            clean_role = role.strip().lower()
+            if clean_role not in VALID_ROLES:
+                raise InvalidParameterException(
+                    f"Invalid voice role: {role} (expected one of {sorted(VALID_ROLES)})"
+                )
+
+        merged_meta = dict(existing.metadata or {})
+        new_duration: Optional[float] = None
+        meta_to_save: Optional[dict[str, Any]] = None
+
+        if clean_audio and not merged_meta.get("audio_cleaned"):
+            if not os.path.isfile(existing.sample_path):
+                raise NotFoundException(
+                    f"Voice audio sample file missing for voice_id={voice_id}"
+                )
+            tmp_wav_path = str(
+                self._registered_dir / f".{voice_id}.{uuid.uuid4().hex[:6]}.clean.wav"
+            )
+            try:
+                new_duration = await run_sync(
+                    _convert_to_24k_mono_wav,
+                    existing.sample_path,
+                    tmp_wav_path,
+                    denoise=True,
+                )
+                os.replace(tmp_wav_path, existing.sample_path)
+            except Exception:
+                cleanup_temp_file(tmp_wav_path)
+                raise
+            merged_meta["audio_cleaned"] = True
+            meta_to_save = merged_meta
+
+        clean_prompt = prompt_text.strip() if prompt_text is not None else None
+        updated = self._store.update_voice(
+            voice_id,
+            name=clean_name,
+            role=clean_role,
+            prompt_text=clean_prompt,
+            duration_sec=new_duration,
+            metadata=meta_to_save,
+        )
+        if updated is None:
+            raise NotFoundException(f"Voice not found: {voice_id}")
+        return updated
 
     def delete_voice(self, voice_id: str) -> Optional[VoiceRecord]:
         record = self._store.delete_voice(voice_id)

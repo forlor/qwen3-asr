@@ -51,6 +51,7 @@ class RealtimeTTSBridge:
                 instruct=self.instruct,
                 speed=self.speed,
                 auto_prosody=self.auto_prosody,
+                engine_stream=(self.audio_format != "wav"),
             )
             yield {
                 "type": "tts_start",

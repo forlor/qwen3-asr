@@ -15,7 +15,7 @@ import {
   RISK_LEVEL_CN,
   setBanner,
   SEVERITY_CN,
-} from './helpers.js?v=3';
+} from './helpers.js?v=4';
 
 export function mountTranslateTab(root, ctx) {
   root.textContent = '';

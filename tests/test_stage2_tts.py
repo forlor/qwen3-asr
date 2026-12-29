@@ -282,3 +282,107 @@ def test_entrypoint_toggles_tts_subprocess():
         assert [s.name for s in svcs] == ["r2t2", "tts", "api"]
         assert svcs[1].url == launcher.TTS_URL_HEALTH
         assert svcs[2].env["TTS_URL"] == "http://127.0.0.1:8003"
+
+
+def test_tts_non_streaming_uses_engine_stream_false_and_smooth_stitching(tmp_path: Path):
+    import asyncio
+
+    sample_wav = _make_wav_file(tmp_path / "ref_clean.wav")
+    long_text = "这是一段比较长的测试语音，我们需要检查默认切句上限是否已经收缩到五十五字以内，以及多句拼接是否会自动加上平滑静音停顿和边缘淡入淡出效果。"
+    chunks = split_tts_sentences(long_text)
+    assert len(chunks) >= 2
+    assert all(len(c) <= 55 for c in chunks)
+
+    class _ToneTTSClient:
+        is_configured = True
+
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        async def health(self) -> dict:
+            return {"ready": True, "configured": True}
+
+        async def stream_pcm(
+            self,
+            *,
+            text: str,
+            prompt_wav_path: str,
+            prompt_text: str = "",
+            instruct: str = "",
+            speed: float = 1.0,
+            stream: bool = True,
+        ):
+            self.calls.append({"text": text, "stream": stream})
+            pcm = (np.ones(2400, dtype="<i2") * 4000).tobytes()
+
+            async def _gen():
+                yield pcm
+
+            return 24000, _gen()
+
+    voice_svc = VoiceService(
+        db_path=str(tmp_path / "v.db"),
+        storage_dir=str(tmp_path / "voices"),
+        transcribe_clip_fn=lambda p: "参考",
+    )
+    voice = asyncio.run(
+        voice_svc.register_voice(
+            name="清晰度测试", role="officer", source_path=str(sample_wav), prompt_text="测试"
+        )
+    )
+    fake_client = _ToneTTSClient()
+    tts_svc = TTSService(client=fake_client)  # type: ignore[arg-type]
+
+    # 1) Non-streaming synthesize_bytes uses stream=False and adds 120ms silence + edge fade
+    pcm_bytes, media_type, sr = asyncio.run(
+        tts_svc.synthesize_bytes(
+            text="这是一句超过三十五个字的完整测试句子用于触发分句拼接效果。这是第二句同样超过三十个字的测试句子确保一定分成两段输出。",
+            prompt_wav_path=voice.sample_path,
+            prompt_text=voice.prompt_text,
+            response_format="pcm",
+        )
+    )
+    assert media_type == "audio/pcm"
+    assert sr == 24000
+    assert [c["stream"] for c in fake_client.calls] == [False, False]
+    samples = np.frombuffer(pcm_bytes, dtype="<i2")
+    # 2400 (seg1) + 2880 (120ms silence) + 2400 (seg2) = 7680 samples
+    assert len(samples) == 7680
+    assert samples[0] == 0
+    assert samples[-1] == 0
+    assert np.all(samples[2400 : 2400 + 2880] == 0)
+    assert int(samples[1200]) == 4000
+
+    # 2) Public HTTP API non-streaming vs streaming forwarding
+    reset_voice_service_for_tests(voice_svc)
+    reset_tts_service_for_tests(tts_svc)
+    app = FastAPI()
+    app.include_router(tts_router)
+    try:
+        with TestClient(app) as client:
+            fake_client.calls.clear()
+            r1 = client.post(
+                "/v1/audio/speech",
+                json={"input": "单句非流式。", "voice": voice.voice_id, "stream": False},
+            )
+            assert r1.status_code == 200
+            assert fake_client.calls[-1]["stream"] is False
+
+            with open(sample_wav, "rb") as f:
+                r2 = client.post(
+                    "/v1/tts/clone",
+                    data={"text": "单句克隆非流式。", "prompt_text": "测试", "stream": "false"},
+                    files={"prompt_audio": ("ref.wav", f, "audio/wav")},
+                )
+            assert r2.status_code == 200
+            assert fake_client.calls[-1]["stream"] is False
+
+            r3 = client.post(
+                "/v1/audio/speech",
+                json={"input": "单句流式。", "voice": voice.voice_id, "response_format": "pcm", "stream": True},
+            )
+            assert r3.status_code == 200
+            assert fake_client.calls[-1]["stream"] is True
+    finally:
+        reset_voice_service_for_tests(None)
+        reset_tts_service_for_tests(None)

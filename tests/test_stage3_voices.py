@@ -266,3 +266,125 @@ def test_stereo_channel_mapping_extraction(tmp_path: Path):
             assert roles == {"officer", "inmate"}
     finally:
         reset_voice_service_for_tests(None)
+
+
+def test_clean_reference_waveform_hum_removal_and_ffmpeg_fallback():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from app.services.voices.audio_clean import (
+        _needs_broadband_denoise,
+        _remove_hum_and_rumble,
+        clean_reference_waveform,
+    )
+
+    sr = 24000
+    t = np.linspace(0.0, 2.0, sr * 2, endpoint=False, dtype=np.float32)
+
+    # Pure continuous sine tone must NOT trigger broadband denoise (dynamic pauses absent).
+    pure_tone = 0.2 * np.sin(2.0 * np.pi * 240.0 * t)
+    assert _needs_broadband_denoise(pure_tone, sr) is False
+
+    # Strong DC + 50Hz mains hum + broadband hiss + speech bursts
+    rng = np.random.default_rng(42)
+    hum = 0.15 + 0.12 * np.sin(2.0 * np.pi * 50.0 * t)
+    hiss = rng.normal(0.0, 0.015, size=t.shape).astype(np.float32)
+    speech_env = np.where((t % 0.6) < 0.35, 0.22, 0.0).astype(np.float32)
+    noisy_speech = hum + hiss + speech_env * np.sin(2.0 * np.pi * 260.0 * t)
+    assert _needs_broadband_denoise(_remove_hum_and_rumble(noisy_speech, sr), sr) is True
+
+    with patch("app.services.voices.audio_clean.shutil.which", return_value=None):
+        cleaned = clean_reference_waveform(noisy_speech, sample_rate=sr, denoise=True)
+    assert abs(float(np.mean(cleaned))) < 0.01
+    # Check 50Hz energy dropped dramatically compared to 260Hz vocal energy
+    spec = np.abs(np.fft.rfft(cleaned))
+    freqs = np.fft.rfftfreq(len(cleaned), d=1.0 / sr)
+    p50 = float(spec[np.argmin(np.abs(freqs - 50.0))])
+    p260 = float(spec[np.argmin(np.abs(freqs - 260.0))])
+    assert p50 < p260 * 0.05
+
+    # When ffmpeg is present, afftdn filter is called and valid float32 PCM is accepted
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd, *, input, capture_output, check, timeout):
+        calls.append(list(cmd))
+        arr = np.frombuffer(input, dtype="<f4") * 0.9
+        return SimpleNamespace(stdout=arr.astype("<f4").tobytes())
+
+    with patch("app.services.voices.audio_clean.shutil.which", return_value="/usr/bin/ffmpeg"):
+        with patch("app.services.voices.audio_clean.subprocess.run", side_effect=_fake_run):
+            clean_reference_waveform(noisy_speech, sample_rate=sr, denoise=True)
+    assert len(calls) == 1
+    assert any("afftdn=" in part for part in calls[0])
+
+
+def test_patch_voice_updates_prompt_text_and_cleans_audio_idempotently(tmp_path: Path):
+    import asyncio
+    from unittest.mock import patch
+
+    wav = _make_speech_like_wav(tmp_path / "voice_raw.wav", duration_sec=3.0, sr=24000)
+    svc = VoiceService(
+        db_path=str(tmp_path / "patch.db"),
+        storage_dir=str(tmp_path / "patch_store"),
+        transcribe_clip_fn=lambda p: "原始自动转写。",
+    )
+    reset_voice_service_for_tests(svc)
+    app = FastAPI()
+    app.include_router(voices_router)
+    try:
+        #dialogue_extract registration must skip duplicate denoise while marking cleaned
+        clean_flags: list[bool] = []
+        orig_convert = __import__(
+            "app.services.voices.service", fromlist=["_convert_to_24k_mono_wav"]
+        )._convert_to_24k_mono_wav
+
+        def _spy_convert(src, dst, *, denoise=True):
+            clean_flags.append(bool(denoise))
+            return orig_convert(src, dst, denoise=denoise)
+
+        with patch("app.services.voices.service._convert_to_24k_mono_wav", side_effect=_spy_convert):
+            v_ext = asyncio.run(
+                svc.register_voice(
+                    name="谈话提取",
+                    role="inmate",
+                    source_path=str(wav),
+                    source_type="dialogue_extract",
+                )
+            )
+            assert clean_flags == [False]
+            assert v_ext.metadata.get("audio_cleaned") is True
+
+            # Simulate legacy pre-existing voice without audio_cleaned flag
+            v_legacy = asyncio.run(
+                svc.register_voice(name="旧音色", role="officer", source_path=str(wav))
+            )
+            svc._store.update_voice(v_legacy.voice_id, metadata={})
+            clean_flags.clear()
+
+            with TestClient(app) as client:
+                r_txt = client.patch(
+                    f"/v1/voices/{v_legacy.voice_id}",
+                    json={"prompt_text": "人工校对后的精准参考文本。"},
+                )
+                assert r_txt.status_code == 200
+                assert r_txt.json()["prompt_text"] == "人工校对后的精准参考文本。"
+                assert clean_flags == []
+
+                # First clean_audio=True runs cleanup and sets audio_cleaned=True
+                r_clean1 = client.patch(
+                    f"/v1/voices/{v_legacy.voice_id}",
+                    json={"clean_audio": True},
+                )
+                assert r_clean1.status_code == 200
+                assert r_clean1.json()["metadata"]["audio_cleaned"] is True
+                assert clean_flags == [True]
+
+                # Second clean_audio=True is idempotent (does not double-denoise)
+                r_clean2 = client.patch(
+                    f"/v1/voices/{v_legacy.voice_id}",
+                    json={"clean_audio": True},
+                )
+                assert r_clean2.status_code == 200
+                assert clean_flags == [True]
+    finally:
+        reset_voice_service_for_tests(None)

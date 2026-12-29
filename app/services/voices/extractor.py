@@ -20,6 +20,8 @@ import soundfile as sf
 
 from app.services.translation import get_translation_service
 
+from .audio_clean import clean_reference_waveform
+
 logger = logging.getLogger(__name__)
 
 VALID_ROLES = {"officer", "inmate", "unknown", "custom", "preset"}
@@ -251,11 +253,7 @@ def crop_audio_clip(
     if clip.size == 0:
         raise ValueError(f"Cropped audio clip is empty ({start_sec}s - {end_sec}s)")
 
-    # Normalize gently (cap gain at 4x) so quiet room hum isn't over-amplified into CosyVoice3 prompts.
-    peak = float(np.max(np.abs(clip)))
-    if 0.005 < peak < 0.20:
-        gain = min(4.0, 0.35 / peak)
-        clip = np.clip(clip * gain, -0.95, 0.95)
+    clip = clean_reference_waveform(clip, sample_rate=target_sr, denoise=True)
 
     sf.write(dest_path, clip, target_sr, subtype="PCM_16")
     return round(len(clip) / target_sr, 3)
