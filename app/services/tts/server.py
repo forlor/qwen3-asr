@@ -12,6 +12,7 @@ import asyncio
 import hmac
 import logging
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -54,6 +55,17 @@ def _format_cosyvoice3_prompt_text(prompt_text: str) -> str:
     if "<|endofprompt|>" in cleaned:
         return cleaned
     return f"You are a helpful assistant.<|endofprompt|>{cleaned}"
+
+
+_INLINE_PROSODY_TAG_RE = re.compile(
+    r"\[(?:breath|quick_breath|sigh|laughter|cough|noise|clucking|accent|hissing|vocalized-noise|lipsmack|mn)\]"
+    r"|</?(?:strong|laughter)>",
+    flags=re.IGNORECASE,
+)
+
+
+def _has_cosyvoice_inline_tags(text: str) -> bool:
+    return bool(_INLINE_PROSODY_TAG_RE.search(text or ""))
 
 
 def _tensor_to_pcm16_bytes(speech: Any) -> bytes:
@@ -201,25 +213,50 @@ class CosyVoice3Engine:
             with self._lock, ctx:
                 if cancel_event is not None and cancel_event.is_set():
                     return
+                use_text_frontend = not _has_cosyvoice_inline_tags(req.text)
+                if not use_text_frontend:
+                    logger.debug(
+                        "CosyVoice3 inline tags detected; bypassing wetext text_frontend"
+                    )
                 instruct = _format_cosyvoice3_instruct(req.instruct)
                 if instruct:
                     # Clone timbre from prompt_wav_path + control emotion/intonation/dialect via instruct!
-                    generator = self._model.inference_instruct2(
-                        req.text,
-                        instruct,
-                        effective_prompt_wav,
-                        stream=req.stream,
-                        speed=req.speed,
-                    )
+                    try:
+                        generator = self._model.inference_instruct2(
+                            req.text,
+                            instruct,
+                            effective_prompt_wav,
+                            stream=req.stream,
+                            speed=req.speed,
+                            text_frontend=use_text_frontend,
+                        )
+                    except TypeError:
+                        generator = self._model.inference_instruct2(
+                            req.text,
+                            instruct,
+                            effective_prompt_wav,
+                            stream=req.stream,
+                            speed=req.speed,
+                        )
                 else:
                     prompt_text = _format_cosyvoice3_prompt_text(req.prompt_text)
-                    generator = self._model.inference_zero_shot(
-                        req.text,
-                        prompt_text,
-                        effective_prompt_wav,
-                        stream=req.stream,
-                        speed=req.speed,
-                    )
+                    try:
+                        generator = self._model.inference_zero_shot(
+                            req.text,
+                            prompt_text,
+                            effective_prompt_wav,
+                            stream=req.stream,
+                            speed=req.speed,
+                            text_frontend=use_text_frontend,
+                        )
+                    except TypeError:
+                        generator = self._model.inference_zero_shot(
+                            req.text,
+                            prompt_text,
+                            effective_prompt_wav,
+                            stream=req.stream,
+                            speed=req.speed,
+                        )
 
                 for item in generator:
                     if cancel_event is not None and cancel_event.is_set():

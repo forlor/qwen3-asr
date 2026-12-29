@@ -176,3 +176,89 @@ def test_speech_api_auto_prosody_uses_llm_and_keeps_zeroshot_mode(tmp_path: Path
         reset_translation_service_for_tests(None)
         reset_tts_service_for_tests(None)
         reset_voice_service_for_tests(None)
+
+
+def test_cosyvoice3_engine_bypasses_text_frontend_only_when_inline_tags_present(tmp_path: Path):
+    from app.services.tts.server import CosyVoice3Engine, SynthesizeRequest
+
+    ref_wav = tmp_path / "ref.wav"
+    t = np.linspace(0, 1.0, 24000, endpoint=False, dtype=np.float32)
+    sf.write(str(ref_wav), 0.2 * np.sin(2 * np.pi * 220 * t), 24000, subtype="PCM_16")
+
+    class _SpyModel:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def inference_zero_shot(
+            self, text, prompt_text, prompt_wav, *, stream=False, speed=1.0, text_frontend=True
+        ):
+            self.calls.append({"mode": "zero_shot", "text": text, "text_frontend": text_frontend})
+            yield {"tts_speech": np.zeros(1200, dtype=np.float32)}
+
+        def inference_instruct2(
+            self, text, instruct, prompt_wav, *, stream=False, speed=1.0, text_frontend=True
+        ):
+            self.calls.append({"mode": "instruct2", "text": text, "text_frontend": text_frontend})
+            yield {"tts_speech": np.zeros(1200, dtype=np.float32)}
+
+    engine = CosyVoice3Engine(str(tmp_path))
+    spy = _SpyModel()
+    engine._model = spy
+    engine.ready = True
+
+    # 1) Plain text keeps text_frontend=True
+    list(
+        engine.synthesize_pcm_chunks(
+            SynthesizeRequest(text="今天天气真不错。", prompt_wav_path=str(ref_wav), prompt_text="你好")
+        )
+    )
+    # 2) Zero-shot with inline tags disables wetext text_frontend
+    list(
+        engine.synthesize_pcm_chunks(
+            SynthesizeRequest(
+                text="请大家<strong>认真遵守</strong>规定，[quick_breath]保持秩序。",
+                prompt_wav_path=str(ref_wav),
+                prompt_text="你好",
+            )
+        )
+    )
+    # 3) Instruct2 with inline tags also disables wetext text_frontend
+    list(
+        engine.synthesize_pcm_chunks(
+            SynthesizeRequest(
+                text="我知道错了，[sigh]确实非常后悔。",
+                prompt_wav_path=str(ref_wav),
+                instruct="语气沉重",
+            )
+        )
+    )
+
+    assert [c["text_frontend"] for c in spy.calls] == [True, False, False]
+
+
+def test_annotate_inline_prosody_caps_excessive_tags():
+    # Over-tagged short sentence: [cough] removed, [breath] on short sentence stripped,
+    # and excessive sound/strong tags capped cleanly while preserving every character.
+    short_src = "今天在监区遵守纪律，积极参加学习活动。"
+    noisy_llm = "[cough]今天在[breath]<strong>监区</strong><strong>遵守纪律</strong>，[laughter]积极参加[sigh]<strong>学习活动</strong>。"
+    prov = _MockTagProvider(noisy_llm)
+    out = asyncio.run(
+        annotate_inline_prosody(short_src, service=TranslationService(provider=prov))
+    )
+    assert "[cough]" not in out
+    assert "[breath]" not in out
+    assert "[quick_breath]" not in out
+    assert out.count("[laughter]") + out.count("[sigh]") <= 1
+    assert out.count("<strong>") == 1 and out.count("</strong>") == 1
+
+    # Long sentence downgrades [breath] -> [quick_breath] and keeps density capped
+    long_src = "请大家严格遵守监区管理规定，遇到任何家庭困难都要及时向管教民警书面反映情况。"
+    long_llm = "请大家严格遵守监区管理规定，[breath]遇到任何<strong>家庭困难</strong>都要[breath]及时向管教民警书面反映情况。"
+    out_long = asyncio.run(
+        annotate_inline_prosody(
+            long_src, service=TranslationService(provider=_MockTagProvider(long_llm))
+        )
+    )
+    assert "[breath]" not in out_long
+    assert out_long.count("[quick_breath]") == 1
+    assert "<strong>家庭困难</strong>" in out_long
