@@ -467,6 +467,17 @@ def test_monitor_demo_routes_offline_and_xss_hygiene():
         assert f"{cat}:" in helpers_js, f"Missing Chinese label for category {cat}"
     assert "JEV_PRESET_CN" in tools_js and "cnLabel(JEV_PRESET_CN" in tools_js
 
+    # Verify Tab 1 speaker diarization status badge + MicStreamer graceful stop flush
+    from app.utils.speaker_diarizer import SpeakerDiarizer
+
+    assert SpeakerDiarizer().is_ready is False
+    demo_html = Path("app/static/monitor_demo.html").read_text(encoding="utf-8")
+    demo_ui = Path("app/static/monitor_demo_ui.js").read_text(encoding="utf-8")
+    assert "spkStatusBadge" in demo_html
+    assert "setSpeakerDiarizationStatus" in demo_ui
+    assert "setSpeakerDiarizationStatus" in Path("app/static/monitor_demo.js").read_text(encoding="utf-8")
+    assert "_flushAndEmitStopped" in streamer_js
+
 
 def test_low_clarity_near_far_talk_suppresses_false_positives_and_llm_hallucination(tmp_path: Path):
     """Replay real measured intercom false positives vs genuine shouting & verify anti-hallucination."""

@@ -13,7 +13,7 @@ import {
   setBanner,
   STAGE_CN,
   TIMING_CN,
-} from './helpers.js?v=4';
+} from './helpers.js?v=5';
 
 export function mountPipelineTab(root, ctx) {
   root.textContent = '';

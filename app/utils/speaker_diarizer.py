@@ -73,6 +73,10 @@ class SpeakerDiarizer:
         self._closed = False
         self._frame_seconds = 0.01
 
+    @property
+    def is_ready(self) -> bool:
+        return self._model is not None
+
     def warmup(self) -> None:
         with self._lock:
             if self._closed:

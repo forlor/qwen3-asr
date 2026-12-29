@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """API v1版本路由"""
 
+import os
 import time
 from fastapi import APIRouter, Request
 from fastapi.responses import PlainTextResponse
@@ -172,6 +173,13 @@ async def service_status(request: Request):
         monitor_summary = get_monitor_service().status_summary()
     except Exception:
         monitor_summary = {"keywords_count": 0, "pending_alerts": 0}
+    try:
+        from ...utils.speaker_diarizer import get_speaker_diarizer
+
+        spk_ready = bool(get_speaker_diarizer().is_ready)
+    except Exception:
+        spk_ready = False
+    spk_available = spk_ready or os.path.isdir(settings.NEMOTRON_MODEL_PATH)
     return {
         "app": settings.APP_NAME,
         "version": settings.APP_VERSION,
@@ -182,6 +190,8 @@ async def service_status(request: Request):
         "offline_no_diarization_segmenter": settings.OFFLINE_NO_DIARIZATION_SEGMENTER,
         "loaded_models": runtime_router.get_loaded_model_ids(),
         "gpu_memory": mem.get("gpu_memory"),
+        "speaker_diarization_ready": spk_ready,
+        "speaker_diarization_available": spk_available,
         "translation_configured": get_translation_service().is_configured,
         "translation_model": settings.TRANSLATION_MODEL,
         "tts_enabled": settings.ENABLE_TTS,

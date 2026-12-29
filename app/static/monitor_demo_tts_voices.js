@@ -2,7 +2,7 @@
  * Tab 3 (TTS & Zero-Shot Clone) & Tab 4 (Voice Library + Dual-Speaker Extraction).
  */
 
-import { cnLabel, el, EXTRACT_STATUS_CN, fmtTs, ROLE_CN, setBanner } from './helpers.js?v=4';
+import { cnLabel, el, EXTRACT_STATUS_CN, fmtTs, ROLE_CN, setBanner } from './helpers.js?v=5';
 
 export function mountTtsTab(root, ctx) {
   root.textContent = '';

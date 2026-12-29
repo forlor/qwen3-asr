@@ -1,9 +1,9 @@
-import { FileRealtimeStreamer, MicStreamer } from './audio-streamer.js?v=4';
-import { createApiContext } from './helpers.js?v=4';
-import { mountPipelineTab } from './pipeline.js?v=4';
-import { mountToolsTab, mountTranslateTab } from './tools.js?v=4';
-import { mountTtsTab, mountVoicesTab } from './tts-voices.js?v=4';
-import { MonitorDashboardUI, fmtSec, setConnDot, setStatus } from './ui.js?v=4';
+import { FileRealtimeStreamer, MicStreamer } from './audio-streamer.js?v=5';
+import { createApiContext } from './helpers.js?v=5';
+import { mountPipelineTab } from './pipeline.js?v=5';
+import { mountToolsTab, mountTranslateTab } from './tools.js?v=5';
+import { mountTtsTab, mountVoicesTab } from './tts-voices.js?v=5';
+import { MonitorDashboardUI, fmtSec, setConnDot, setStatus } from './ui.js?v=5';
 
 const $ = (id) => document.getElementById(id);
 const BASE = location.pathname.replace(/\/monitor-demo\/?$/, '');
@@ -122,6 +122,7 @@ async function handleWsEvent(ev) {
   if (ev.ready) {
     clearTimeout(connectTimer);
     setConnDot('live');
+    ui.setSpeakerDiarizationStatus(Boolean(ev.speaker_diarization), { live: true });
     try { await startActiveStreamer(); } catch (err) { await cleanupSession(err.message || String(err), true); }
     return;
   }
@@ -300,7 +301,7 @@ $('btnStop').onclick = async () => {
     streamer.requestStop();
     stopTimer = setTimeout(() => {
       if (running) cleanupSession('已手动停止监测');
-    }, 5000);
+    }, 25000);
   } else {
     if (ws?.readyState === WebSocket.OPEN) ws.send('end');
     await cleanupSession('已手动停止监测');

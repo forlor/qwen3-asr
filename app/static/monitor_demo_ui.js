@@ -11,7 +11,7 @@ import {
   SCENE_ACOUSTIC_CN,
   TRIGGER_CN,
   cnLabel,
-} from './helpers.js?v=4';
+} from './helpers.js?v=5';
 
 const $ = (id) => document.getElementById(id);
 
@@ -54,6 +54,7 @@ export class MonitorDashboardUI {
     this.blobUrls = [];
     this.hitTotal = 0;
     this.alertTotal = 0;
+    this.liveSpeakerStatus = null;
   }
 
   revokeBlobUrls() {
@@ -67,6 +68,7 @@ export class MonitorDashboardUI {
     this.hitWords.clear();
     this.hitTotal = 0;
     this.alertTotal = 0;
+    this.liveSpeakerStatus = null;
     $('hitCountBadge').textContent = '命中敏感词: 0';
     $('alertCountBadge').textContent = '预警: 0';
     $('hitPills').textContent = '';
@@ -325,6 +327,25 @@ export class MonitorDashboardUI {
     this.updateRiskBanner(alert.risk_level, alert.risk_score, alert.summary);
   }
 
+  setSpeakerDiarizationStatus(ready, { available = false, live = false } = {}) {
+    if (live) this.liveSpeakerStatus = Boolean(ready);
+    const badge = $('spkStatusBadge');
+    if (!badge) return;
+    if (ready) {
+      badge.textContent = '说话人分离: 就绪';
+      badge.className = 'badge ok';
+      badge.title = 'Nemotron 实时说话人分离已就绪，句末自动回填说话人标签';
+    } else if (available) {
+      badge.textContent = '说话人分离: 待加载';
+      badge.className = 'badge';
+      badge.title = '首次开启实时监测时自动加载 Nemotron 说话人模型';
+    } else {
+      badge.textContent = '说话人分离: 未加载';
+      badge.className = 'badge warn';
+      badge.title = '服务端未加载 Nemotron 说话人分离模型，实时转写将不标注说话人';
+    }
+  }
+
   updateStatusPills(st) {
     $('pillAsr').textContent = `ASR: ${st.loaded_models?.length ? '就绪' : '未就绪'}`;
     $('pillAsr').className = `pill ${st.loaded_models?.length ? 'ok' : 'warn'}`;
@@ -342,5 +363,10 @@ export class MonitorDashboardUI {
     }
     $('pillKw').textContent = `词库: ${st.monitor_keywords_count ?? 0} 条`;
     $('pillKw').className = 'pill ok';
+    if (this.liveSpeakerStatus === null && st.speaker_diarization_ready !== undefined) {
+      this.setSpeakerDiarizationStatus(Boolean(st.speaker_diarization_ready), {
+        available: Boolean(st.speaker_diarization_available),
+      });
+    }
   }
 }

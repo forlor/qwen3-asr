@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>智能语音实时监测与风险研判台 · AsrServe</title>
-  <link rel="stylesheet" href="./monitor-demo/app.css?v=4">
+  <link rel="stylesheet" href="./monitor-demo/app.css?v=5">
 </head>
 <body>
   <header class="topbar">
@@ -154,7 +154,10 @@
       <!-- 实时转写流 + 敏感词即时命中 -->
       <div class="section-head">
         <h2>实时语音转写流</h2>
-        <span class="badge" id="hitCountBadge">命中敏感词: 0</span>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <span class="badge" id="spkStatusBadge">说话人分离: 检测中</span>
+          <span class="badge" id="hitCountBadge">命中敏感词: 0</span>
+        </div>
       </div>
       <div class="hit-pills" id="hitPills"></div>
       <div class="transcript-box" id="transcriptBox" aria-live="polite">
@@ -235,6 +238,6 @@
   <section id="viewTranslate" class="tab-view hidden"></section>
   <section id="viewTools" class="tab-view hidden"></section>
 
-  <script type="module" src="./monitor-demo/app.js?v=4"></script>
+  <script type="module" src="./monitor-demo/app.js?v=5"></script>
 </body>
 </html>

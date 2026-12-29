@@ -168,6 +168,33 @@ async function attachPcmCapture(ctx, sourceNode, { recorderUrl, onFrame, onStopp
   };
 }
 
+function startLevelPump(owner) {
+  if (!owner.analyser) return;
+  const buf = new Uint8Array(owner.analyser.fftSize);
+  const tick = () => {
+    if (!owner.analyser) return;
+    owner.analyser.getByteTimeDomainData(buf);
+    owner.onLevel?.(buf);
+    owner.rafId = requestAnimationFrame(tick);
+  };
+  owner.rafId = requestAnimationFrame(tick);
+}
+
+function pumpSilenceTail({ silenceFrames, onFrame, onDone, setTimer, isAborted }) {
+  let sent = 0;
+  const tick = () => {
+    if (isAborted()) return;
+    if (sent < silenceFrames) {
+      onFrame?.(new Int16Array(CHUNK_SAMPLES).buffer);
+      sent += 1;
+      setTimer(setTimeout(tick, 25));
+    } else {
+      onDone?.();
+    }
+  };
+  tick();
+}
+
 export class MicStreamer {
   constructor({ onFrame, onStopped, onLevel, recorderUrl = './realtime/recorder.js' }) {
     this.onFrame = onFrame;
@@ -180,6 +207,10 @@ export class MicStreamer {
     this.analyser = null;
     this.rafId = null;
     this.stopping = false;
+    this.stoppedEmitted = false;
+    this.endTimer = null;
+    this.stopFallbackTimer = null;
+    this.aborted = false;
   }
 
   async start() {
@@ -199,31 +230,41 @@ export class MicStreamer {
 
     this.capture = await attachPcmCapture(this.ctx, source, {
       recorderUrl: this.recorderUrl,
-      onFrame: (buf) => this.onFrame?.(buf),
-      onStopped: () => this.onStopped?.(),
+      onFrame: (buf) => { if (!this.stoppedEmitted && !this.aborted) this.onFrame?.(buf); },
+      onStopped: () => this._flushAndEmitStopped(2),
     });
-    this._pumpLevel();
+    startLevelPump(this);
   }
 
-  _pumpLevel() {
-    if (!this.analyser) return;
-    const buf = new Uint8Array(this.analyser.fftSize);
-    const tick = () => {
-      if (!this.analyser) return;
-      this.analyser.getByteTimeDomainData(buf);
-      this.onLevel?.(buf);
-      this.rafId = requestAnimationFrame(tick);
-    };
-    this.rafId = requestAnimationFrame(tick);
+  _flushAndEmitStopped(silenceFrames = 2) {
+    if (this.aborted || this.stoppedEmitted) return;
+    this.stoppedEmitted = true;
+    clearTimeout(this.stopFallbackTimer);
+    this.stopFallbackTimer = null;
+    this.stream?.getTracks().forEach((t) => t.stop());
+    pumpSilenceTail({
+      silenceFrames,
+      onFrame: this.onFrame,
+      onDone: this.onStopped,
+      setTimer: (t) => { this.endTimer = t; },
+      isAborted: () => this.aborted,
+    });
   }
 
   requestStop() {
-    if (this.stopping) return;
+    if (this.stopping || this.stoppedEmitted) return;
     this.stopping = true;
     this.capture?.requestStop();
+    this.stopFallbackTimer = setTimeout(() => this._flushAndEmitStopped(2), 250);
   }
 
   async close() {
+    this.aborted = true;
+    this.stoppedEmitted = true;
+    clearTimeout(this.endTimer);
+    clearTimeout(this.stopFallbackTimer);
+    this.endTimer = null;
+    this.stopFallbackTimer = null;
     if (this.rafId) cancelAnimationFrame(this.rafId);
     this.rafId = null;
     this.analyser = null;
@@ -337,7 +378,7 @@ export class FileRealtimeStreamer {
     };
 
     await this.audioEl.play();
-    this._pumpLevel();
+    startLevelPump(this);
   }
 
   _flushAndEmitStopped(silenceFrames = 2) {
@@ -346,18 +387,13 @@ export class FileRealtimeStreamer {
     clearInterval(this.progressTimer);
     this.progressTimer = null;
     this.capture?.requestStop();
-    let sent = 0;
-    const flushSilence = () => {
-      if (this.aborted) return;
-      if (sent < silenceFrames) {
-        this.onFrame?.(new Int16Array(CHUNK_SAMPLES).buffer);
-        sent += 1;
-        this.endTimer = setTimeout(flushSilence, 25);
-      } else {
-        this.onStopped?.();
-      }
-    };
-    flushSilence();
+    pumpSilenceTail({
+      silenceFrames,
+      onFrame: this.onFrame,
+      onDone: this.onStopped,
+      setTimer: (t) => { this.endTimer = t; },
+      isAborted: () => this.aborted,
+    });
   }
 
   requestStop() {
@@ -381,18 +417,6 @@ export class FileRealtimeStreamer {
       const cap = this.durationSec || (Number.isFinite(this.audioEl.duration) ? this.audioEl.duration : Infinity);
       this.audioEl.currentTime = Math.max(0, Math.min(cap, sec));
     }
-  }
-
-  _pumpLevel() {
-    if (!this.analyser) return;
-    const buf = new Uint8Array(this.analyser.fftSize);
-    const tick = () => {
-      if (!this.analyser) return;
-      this.analyser.getByteTimeDomainData(buf);
-      this.onLevel?.(buf);
-      this.rafId = requestAnimationFrame(tick);
-    };
-    this.rafId = requestAnimationFrame(tick);
   }
 
   async close() {
