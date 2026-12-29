@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>智能语音实时监测与风险研判台 · AsrServe</title>
-  <link rel="stylesheet" href="./monitor-demo/app.css?v=2">
+  <link rel="stylesheet" href="./monitor-demo/app.css?v=3">
 </head>
 <body>
   <header class="topbar">
@@ -114,9 +114,9 @@
           <label class="chk"><input type="checkbox" id="cfgTranslate"> 开启实时中英互译</label>
           <label class="field">实时翻译方向
             <select id="cfgTranslateDir">
-              <option value="auto" selected>auto 自动中英</option>
-              <option value="zh2en">zh2en 中→英</option>
-              <option value="en2zh">en2zh 英→中</option>
+              <option value="auto" selected>自动识别（中英互译）</option>
+              <option value="zh2en">中译英</option>
+              <option value="en2zh">英译中</option>
             </select>
           </label>
           <label class="field">监控场景
@@ -137,10 +137,10 @@
           </label>
           <label class="field">预警触发阈值
             <select id="cfgThreshold">
-              <option value="low">Low (低及以上)</option>
-              <option value="medium" selected>Medium (中及以上)</option>
-              <option value="high">High (高及以上)</option>
-              <option value="critical">Critical (仅极高)</option>
+              <option value="low">低风险及以上</option>
+              <option value="medium" selected>中风险及以上</option>
+              <option value="high">高风险及以上</option>
+              <option value="critical">仅极高危预警</option>
             </select>
           </label>
         </div>
@@ -165,9 +165,9 @@
       <div class="quick-kw-bar">
         <input id="newKwWord" type="text" placeholder="测试热加载：输入自定义敏感词（如：秘密接头）">
         <select id="newKwSeverity">
-          <option value="high">高危 (high)</option>
-          <option value="critical">极高 (critical)</option>
-          <option value="medium">中危 (medium)</option>
+          <option value="high">高危</option>
+          <option value="critical">极高危</option>
+          <option value="medium">中危</option>
         </select>
         <button type="button" class="btn secondary small" id="btnAddKw">+ 热添加词库</button>
       </div>
@@ -179,14 +179,14 @@
         <div class="risk-main">
           <div class="risk-tag">当前实时风险判定</div>
           <div class="risk-level-row">
-            <span class="risk-level-text" id="riskLevelText">NONE · 正常</span>
+            <span class="risk-level-text" id="riskLevelText">正常</span>
             <span class="risk-score-num" id="riskScoreNum">0.0</span>
           </div>
           <div class="risk-meta" id="riskMeta">等待音频流输入…</div>
         </div>
         <div class="emotion-card">
           <span class="emotion-label">Jev 主导情绪</span>
-          <span class="emotion-value" id="emotionValue">calm · 平静</span>
+          <span class="emotion-value" id="emotionValue">平静</span>
         </div>
       </div>
 
@@ -235,6 +235,6 @@
   <section id="viewTranslate" class="tab-view hidden"></section>
   <section id="viewTools" class="tab-view hidden"></section>
 
-  <script type="module" src="./monitor-demo/app.js?v=2"></script>
+  <script type="module" src="./monitor-demo/app.js?v=3"></script>
 </body>
 </html>

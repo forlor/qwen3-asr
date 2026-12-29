@@ -456,6 +456,17 @@ def test_monitor_demo_routes_offline_and_xss_hygiene():
     streamer_js = Path("app/static/monitor_audio_streamer.js").read_text(encoding="utf-8")
     assert "ctx.audioWorklet" in streamer_js and "createScriptProcessor" in streamer_js
 
+    from app.services.jev import JEV_PRESETS
+    from app.services.monitor.seed_keywords import DEFAULT_SEED_KEYWORDS
+
+    helpers_js = Path("app/static/monitor_demo_helpers.js").read_text(encoding="utf-8")
+    tools_js = Path("app/static/monitor_demo_tools.js").read_text(encoding="utf-8")
+    for preset_id in JEV_PRESETS:
+        assert f"{preset_id}:" in helpers_js, f"Missing Chinese label for JEV preset {preset_id}"
+    for cat in {item["category"] for item in DEFAULT_SEED_KEYWORDS}:
+        assert f"{cat}:" in helpers_js, f"Missing Chinese label for category {cat}"
+    assert "JEV_PRESET_CN" in tools_js and "cnLabel(JEV_PRESET_CN" in tools_js
+
 
 def test_low_clarity_near_far_talk_suppresses_false_positives_and_llm_hallucination(tmp_path: Path):
     """Replay real measured intercom false positives vs genuine shouting & verify anti-hallucination."""

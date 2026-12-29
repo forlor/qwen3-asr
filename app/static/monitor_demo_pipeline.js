@@ -2,7 +2,18 @@
  * Tab 2: Offline / Async Composable Pipeline & Full Risk Analysis (/v1/pipeline/*, /v1/monitor/analyze).
  */
 
-import { b64ToBlob, el, fmtTs, setBanner } from './helpers.js';
+import {
+  b64ToBlob,
+  cnLabel,
+  el,
+  fmtTs,
+  JOB_STATUS_CN,
+  LANG_CN,
+  RISK_LEVEL_CN,
+  setBanner,
+  STAGE_CN,
+  TIMING_CN,
+} from './helpers.js?v=3';
 
 export function mountPipelineTab(root, ctx) {
   root.textContent = '';
@@ -10,17 +21,17 @@ export function mountPipelineTab(root, ctx) {
 
   const fileIn = el('input', { type: 'file', accept: 'audio/*,.wav,.mp3,.m4a,.ogg,.flac,.mp4' });
   const urlIn = el('input', { type: 'text', placeholder: '或填音频 URL（audio_address，二选一）' });
-  const langSel = el('select', {}, el('option', { value: 'auto', textContent: 'auto 自动' }), el('option', { value: 'zh', textContent: 'zh 中文' }), el('option', { value: 'en', textContent: 'en 英文' }));
+  const langSel = el('select', {}, el('option', { value: 'auto', textContent: '自动识别' }), el('option', { value: 'zh', textContent: '中文' }), el('option', { value: 'en', textContent: '英文' }));
   const hotwordsIn = el('input', { type: 'text', placeholder: '可选专有词热词（逗号分隔）' });
 
   const chkDiar = el('input', { type: 'checkbox', checked: true });
   const chkCorr = el('input', { type: 'checkbox' });
   const chkTrans = el('input', { type: 'checkbox' });
-  const dirSel = el('select', {}, el('option', { value: 'auto', textContent: 'auto 自动中英' }), el('option', { value: 'zh2en', textContent: 'zh2en 中→英' }), el('option', { value: 'en2zh', textContent: 'en2zh 英→中' }));
+  const dirSel = el('select', {}, el('option', { value: 'auto', textContent: '自动识别（中英互译）' }), el('option', { value: 'zh2en', textContent: '中译英' }), el('option', { value: 'en2zh', textContent: '英译中' }));
   const chkTts = el('input', { type: 'checkbox' });
-  const ttsSrcSel = el('select', {}, el('option', { value: 'auto', textContent: 'auto（有译文用译文）' }), el('option', { value: 'translated', textContent: 'translated 译文' }), el('option', { value: 'asr', textContent: 'asr 原文' }));
+  const ttsSrcSel = el('select', {}, el('option', { value: 'auto', textContent: '自动（有译文用译文）' }), el('option', { value: 'translated', textContent: '译文' }), el('option', { value: 'asr', textContent: '原文' }));
   const voiceSel = el('select');
-  const ttsFmtSel = el('select', {}, el('option', { value: 'wav', textContent: 'wav' }), el('option', { value: 'mp3', textContent: 'mp3' }));
+  const ttsFmtSel = el('select', {}, el('option', { value: 'wav', textContent: 'WAV 音频' }), el('option', { value: 'mp3', textContent: 'MP3 音频' }));
   const chkProsody = el('input', { type: 'checkbox' });
   const chkMon = el('input', { type: 'checkbox', checked: true });
   const sceneSel = el('select', {}, el('option', { value: 'general', textContent: '通用监管' }), el('option', { value: 'interview', textContent: '民警谈话' }), el('option', { value: 'dorm', textContent: '监舍监控' }), el('option', { value: 'family_call', textContent: '亲情通话' }));
@@ -100,7 +111,7 @@ export function mountPipelineTab(root, ctx) {
     segBox.textContent = '';
 
     for (const [k, v] of Object.entries(data.timings_ms || {})) {
-      timingRow.appendChild(el('span', { className: 'pill ok', textContent: `${k}: ${v}ms` }));
+      timingRow.appendChild(el('span', { className: 'pill ok', textContent: `${cnLabel(TIMING_CN, k)}: ${v}ms` }));
     }
 
     const asr = data.asr || { text: data.transcript || '', segments: data.segments || [], duration: data.duration_sec };
@@ -110,10 +121,10 @@ export function mountPipelineTab(root, ctx) {
 
     resultSummary.appendChild(el('div', { className: 'kv-row' },
       el('strong', { textContent: `时长: ${Number(asr.duration || 0).toFixed(1)}s` }),
-      tc?.enabled ? el('span', { className: 'pill ok', textContent: `语义纠错: ${tc.corrected_segments} 段${tc.degraded ? ' (降级)' : ''}` }) : null,
+      tc?.enabled ? el('span', { className: 'pill ok', textContent: `语义纠错: ${tc.corrected_segments} 段${tc.degraded ? '（降级）' : ''}` }) : null,
       data.text_correction_count !== undefined ? el('span', { className: 'pill ok', textContent: `语义纠错: ${data.text_correction_count} 段` }) : null,
-      mt?.enabled ? el('span', { className: 'pill ok', textContent: `翻译: ${mt.source_lang}→${mt.target_lang}` }) : null,
-      mon ? el('span', { className: `pill ${mon.risk_level === 'none' || mon.risk_level === 'low' ? 'ok' : 'warn'}`, textContent: `风险: ${(mon.risk_level || 'none').toUpperCase()} (${mon.risk_score ?? 0}分)` }) : null,
+      mt?.enabled ? el('span', { className: 'pill ok', textContent: `翻译: ${cnLabel(LANG_CN, mt.source_lang)}→${cnLabel(LANG_CN, mt.target_lang)}` }) : null,
+      mon ? el('span', { className: `pill ${mon.risk_level === 'none' || mon.risk_level === 'low' ? 'ok' : 'warn'}`, textContent: `风险: ${cnLabel(RISK_LEVEL_CN, mon.risk_level || 'none')}（${mon.risk_score ?? 0}分）` }) : null,
     ));
 
     if (mon?.summary) resultSummary.appendChild(el('div', { className: 'muted', textContent: `研判摘要：${mon.summary}` }));
@@ -203,7 +214,7 @@ export function mountPipelineTab(root, ctx) {
       btnSync.disabled = btnAsync.disabled = btnMonOnly.disabled = true;
       setBanner(statusBar, '正在执行离线全闭环语音监测 (/v1/monitor/analyze)…');
       const data = await ctx.fetchJson('/v1/monitor/analyze', { method: 'POST', body: fd });
-      setBanner(statusBar, `✅ 离线监测完成：${(data.risk_level || 'none').toUpperCase()} (${data.risk_score}分)`);
+      setBanner(statusBar, `✅ 离线监测完成：${cnLabel(RISK_LEVEL_CN, data.risk_level || 'none')}（${data.risk_score}分）`);
       renderResult(data);
     } catch (err) {
       setBanner(statusBar, `离线监测失败：${err.message}`, true);
@@ -217,7 +228,7 @@ export function mountPipelineTab(root, ctx) {
     pollTimer = setInterval(async () => {
       try {
         const j = await ctx.fetchJson(`/v1/pipeline/jobs/${jobId}`);
-        setBanner(statusBar, `任务 ${jobId.slice(0, 10)}… 状态: ${j.status} (${j.progress_percent ?? 0}% · ${j.stage || ''})`);
+        setBanner(statusBar, `任务 ${jobId.slice(0, 10)}… 状态: ${cnLabel(JOB_STATUS_CN, j.status)}（${j.progress_percent ?? 0}% · ${cnLabel(STAGE_CN, j.stage || '')}）`);
         if (j.status === 'completed') {
           stopPolling();
           const audioUrl = j.result?.tts?.enabled ? `/v1/pipeline/jobs/${jobId}/audio` : null;
@@ -225,7 +236,7 @@ export function mountPipelineTab(root, ctx) {
           refreshJobs();
         } else if (j.status === 'failed' || j.status === 'cancelled') {
           stopPolling();
-          setBanner(statusBar, `任务 ${jobId} ${j.status}: ${j.error_message || ''}`, true);
+          setBanner(statusBar, `任务 ${jobId} ${cnLabel(JOB_STATUS_CN, j.status)}: ${j.error_message || ''}`, true);
           refreshJobs();
         }
       } catch {
@@ -267,8 +278,8 @@ export function mountPipelineTab(root, ctx) {
         jobsBox.appendChild(el('div', { className: 'job-row' },
           el('div', {},
             el('strong', { textContent: `${j.job_id.slice(0, 14)} ` }),
-            el('span', { className: `pill ${j.status === 'completed' ? 'ok' : j.status === 'failed' ? 'warn' : ''}`, textContent: `${j.status} ${j.progress_percent ?? 0}%` }),
-            el('div', { className: 'muted', textContent: `${j.filename || 'url'} · ${fmtTs(j.created_at)}` }),
+            el('span', { className: `pill ${j.status === 'completed' ? 'ok' : j.status === 'failed' ? 'warn' : ''}`, textContent: `${cnLabel(JOB_STATUS_CN, j.status)} ${j.progress_percent ?? 0}%` }),
+            el('div', { className: 'muted', textContent: `${j.filename || '网络地址'} · ${fmtTs(j.created_at)}` }),
           ),
           el('div', { className: 'actions' }, viewBtn, delBtn),
         ));

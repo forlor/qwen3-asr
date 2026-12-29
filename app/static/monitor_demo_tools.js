@@ -2,14 +2,27 @@
  * Tab 5 (Translation SSE/Batch) & Tab 6 (Standalone Jev, Keyword Library & Historical Alerts).
  */
 
-import { el, fmtTs, setBanner } from './helpers.js';
+import {
+  ALERT_STATUS_CN,
+  CATEGORY_CN,
+  cnLabel,
+  el,
+  fmtTs,
+  JEV_PRESET_CN,
+  JEV_VALUE_CN,
+  LANG_CN,
+  MATCH_MODE_CN,
+  RISK_LEVEL_CN,
+  setBanner,
+  SEVERITY_CN,
+} from './helpers.js?v=3';
 
 export function mountTranslateTab(root, ctx) {
   root.textContent = '';
   let abortCtrl = null;
 
   const srcText = el('textarea', { rows: 6, value: '请严格遵守监区管理规定，禁止私藏违禁品或相互串供。\n如有家庭实际困难，请及时向管教民警书面反映。' });
-  const dirSel = el('select', {}, el('option', { value: 'auto', textContent: 'auto 自动识别' }), el('option', { value: 'zh2en', textContent: 'zh → en 中译英' }), el('option', { value: 'en2zh', textContent: 'en → zh 英译中' }));
+  const dirSel = el('select', {}, el('option', { value: 'auto', textContent: '自动识别（中英互译）' }), el('option', { value: 'zh2en', textContent: '中译英' }), el('option', { value: 'en2zh', textContent: '英译中' }));
   const glossaryIn = el('input', { type: 'text', placeholder: '术语表 JSON，如 {"监区":"ward","串供":"collusion"}' });
   const contextIn = el('input', { type: 'text', placeholder: '可选领域上下文（如：司法监所管教谈话）' });
   const chkStream = el('input', { type: 'checkbox', checked: true });
@@ -49,7 +62,7 @@ export function mountTranslateTab(root, ctx) {
           body: JSON.stringify({ text, ...params, stream: false }),
         });
         outBox.appendChild(el('div', { className: 'text-preview', textContent: res.translated_text }));
-        setBanner(statusBar, `✅ 翻译完成（${res.source_lang}→${res.target_lang}，模型 ${res.model}，${Math.round(res.latency_ms || (performance.now() - t0))}ms）`);
+        setBanner(statusBar, `✅ 翻译完成（${cnLabel(LANG_CN, res.source_lang)}→${cnLabel(LANG_CN, res.target_lang)}，模型 ${res.model}，${Math.round(res.latency_ms || (performance.now() - t0))}ms）`);
         return;
       }
 
@@ -127,7 +140,7 @@ export function mountTranslateTab(root, ctx) {
       el('div', { className: 'form-grid' },
         el('label', { className: 'field' }, '翻译方向', dirSel),
         el('label', { className: 'chk' }, chkStream, '启用 SSE 流式吐字'),
-        el('label', { className: 'field' }, '术语表 glossary (JSON)', glossaryIn),
+        el('label', { className: 'field' }, '专业术语表（JSON，可选）', glossaryIn),
         el('label', { className: 'field' }, '领域上下文', contextIn),
       ),
       el('label', { className: 'field' }, '待翻译文本（批量模式下按换行分条）', srcText),
@@ -158,14 +171,25 @@ export function mountToolsTab(root, ctx) {
   const scanOut = el('div', { className: 'hit-pills' });
   const toolsStatus = el('div', { className: 'status-line', textContent: '词库 & 历史预警操作就绪' });
   const kwWord = el('input', { type: 'text', placeholder: '新增词条' });
-  const kwCat = el('input', { type: 'text', value: 'custom', placeholder: '分类' });
-  const kwSev = el('select', {}, el('option', { value: 'high', textContent: 'high' }), el('option', { value: 'critical', textContent: 'critical' }), el('option', { value: 'medium', textContent: 'medium' }), el('option', { value: 'low', textContent: 'low' }));
+  const kwCat = el('select', {},
+    el('option', { value: 'custom', textContent: '自定义' }),
+    el('option', { value: 'self_harm', textContent: '自伤自杀' }),
+    el('option', { value: 'violence_escape', textContent: '暴力脱逃' }),
+    el('option', { value: 'dorm_bullying', textContent: '监舍欺凌' }),
+    el('option', { value: 'contraband', textContent: '违禁品' }),
+    el('option', { value: 'collusion', textContent: '串供请托' }),
+    el('option', { value: 'officer_confrontation', textContent: '对抗管教' }),
+    el('option', { value: 'family_crisis', textContent: '亲情变故' }),
+    el('option', { value: 'remote_crime_finance', textContent: '涉黑涉诈资金' }),
+    el('option', { value: 'abuse_insult', textContent: '辱骂威胁' }),
+  );
+  const kwSev = el('select', {}, el('option', { value: 'high', textContent: '高危' }), el('option', { value: 'critical', textContent: '极高危' }), el('option', { value: 'medium', textContent: '中危' }), el('option', { value: 'low', textContent: '低危' }));
   const btnKwAdd = el('button', { type: 'button', className: 'btn primary small', textContent: '+ 入库' });
   const kwFilter = el('input', { type: 'text', placeholder: '按词条或分类过滤…' });
   const kwCount = el('span', { className: 'badge', textContent: '0 条' });
   const kwList = el('div', { className: 'seg-list', style: { maxHeight: '220px' } });
 
-  const alertStatusSel = el('select', {}, el('option', { value: '', textContent: '全部状态' }), el('option', { value: 'pending', textContent: '待处置 pending' }), el('option', { value: 'resolved', textContent: '已处置 resolved' }), el('option', { value: 'false_positive', textContent: '误报 false_positive' }));
+  const alertStatusSel = el('select', {}, el('option', { value: '', textContent: '全部状态' }), el('option', { value: 'pending', textContent: '待处置' }), el('option', { value: 'resolved', textContent: '已处置' }), el('option', { value: 'false_positive', textContent: '误报' }));
   const btnRefreshAlerts = el('button', { type: 'button', className: 'btn ghost small', textContent: '查询预警' });
   const alertsList = el('div', { className: 'seg-list', style: { maxHeight: '320px' } });
 
@@ -178,14 +202,18 @@ export function mountToolsTab(root, ctx) {
       const defSet = new Set(data.default_monitor_presets || []);
       for (const p of data.presets || []) {
         const chk = el('input', { type: 'checkbox', value: p.id, checked: defSet.has(p.id) });
-        presetBox.appendChild(el('label', { className: 'chk', title: p.description || '' }, chk, p.id));
+        presetBox.appendChild(el('label', { className: 'chk', title: p.description ? `${p.description}（${p.id}）` : p.id }, chk, cnLabel(JEV_PRESET_CN, p.id)));
       }
     } catch {}
   }
 
   function renderKeywordRows() {
     const q = kwFilter.value.trim().toLowerCase();
-    const filtered = q ? allKeywords.filter((k) => k.word.toLowerCase().includes(q) || k.category.toLowerCase().includes(q)) : allKeywords;
+    const filtered = q
+      ? allKeywords.filter((k) => k.word.toLowerCase().includes(q)
+        || k.category.toLowerCase().includes(q)
+        || cnLabel(CATEGORY_CN, k.category).toLowerCase().includes(q))
+      : allKeywords;
     kwCount.textContent = `${filtered.length} / ${allKeywords.length} 条`;
     kwList.textContent = '';
     for (const k of filtered.slice(0, 80)) {
@@ -199,7 +227,7 @@ export function mountToolsTab(root, ctx) {
         },
       });
       kwList.appendChild(el('div', { className: 'kw-row' },
-        el('span', { textContent: `${k.word} [${k.category}/${k.severity}] (${k.match_mode})` }),
+        el('span', { textContent: `${k.word} [${cnLabel(CATEGORY_CN, k.category)} / ${cnLabel(SEVERITY_CN, k.severity)}]（${cnLabel(MATCH_MODE_CN, k.match_mode)}）` }),
         del,
       ));
     }
@@ -238,10 +266,11 @@ export function mountToolsTab(root, ctx) {
             } catch (e) { setBanner(toolsStatus, e.message, true); }
           },
         });
+        const cats = (a.categories || []).map((c) => cnLabel(CATEGORY_CN, c)).join(' / ') || '风险预警';
         alertsList.appendChild(el('div', { className: `alert-item lvl-${a.risk_level || 'medium'}` },
           el('div', { className: 'alert-head' },
-            el('strong', { textContent: `[${(a.risk_level || '').toUpperCase()}·${a.risk_score}分] ${(a.categories || []).join('/')}` }),
-            el('span', { className: 'pill ok', textContent: `${a.status} · ${fmtTs(a.created_at)}` }),
+            el('strong', { textContent: `[${cnLabel(RISK_LEVEL_CN, a.risk_level || 'medium')} · ${a.risk_score}分] ${cats}` }),
+            el('span', { className: 'pill ok', textContent: `${cnLabel(ALERT_STATUS_CN, a.status)} · ${fmtTs(a.created_at)}` }),
           ),
           el('div', { textContent: a.summary || '' }),
           el('div', { className: 'alert-actions' }, audio, mkAck('确认处置', 'resolved'), mkAck('标为误报', 'false_positive')),
@@ -266,11 +295,11 @@ export function mountToolsTab(root, ctx) {
       jevResBox.textContent = '';
       for (const [k, v] of Object.entries(res.results || {})) {
         const desc = v.task === 'noul'
-          ? `${v.label} (yes=${Math.round(Number(v.yes_prob || 0) * 100)}%)`
+          ? `${cnLabel(JEV_VALUE_CN, v.label)}（命中概率 ${Math.round(Number(v.yes_prob || 0) * 100)}%）`
           : v.task === 'score'
             ? `评分 ${Number(v.score || 0).toFixed(2)} / 5`
-            : `${v.label} (${Math.round(Number(v.confidence || 0) * 100)}%)`;
-        jevResBox.appendChild(el('div', { className: 'kw-row' }, el('strong', { textContent: k }), el('span', { textContent: desc })));
+            : `${cnLabel(JEV_VALUE_CN, v.label)}（置信度 ${Math.round(Number(v.confidence || 0) * 100)}%）`;
+        jevResBox.appendChild(el('div', { className: 'kw-row' }, el('strong', { textContent: cnLabel(JEV_PRESET_CN, k) }), el('span', { textContent: desc })));
       }
     } catch (err) {
       setBanner(jevStatus, `Jev 研判失败：${err.message}`, true);
@@ -288,7 +317,7 @@ export function mountToolsTab(root, ctx) {
       });
       scanOut.textContent = '';
       for (const h of res.hits || []) {
-        scanOut.appendChild(el('span', { className: `hit-pill ${h.severity}`, textContent: `${h.word}(${h.match_type}) · ${h.category}` }));
+        scanOut.appendChild(el('span', { className: `hit-pill ${h.severity}`, textContent: `${h.word}（${cnLabel(MATCH_MODE_CN, h.match_type)}）· ${cnLabel(CATEGORY_CN, h.category)}` }));
       }
       if (!res.hits?.length) scanOut.appendChild(el('span', { className: 'muted', textContent: '未命中敏感词' }));
     } catch (e) { setBanner(toolsStatus, e.message, true); }
@@ -317,7 +346,7 @@ export function mountToolsTab(root, ctx) {
       el('div', { className: 'section-head' }, el('h2', { textContent: '独立 Qwen-Audio-Jev 音频研判（/v1/audio/jev）' })),
       el('label', { className: 'field' }, '上传音频文件', jevFile),
       presetBox,
-      el('label', { className: 'field' }, '自定义 tasks JSON（可选）', customTasks),
+      el('label', { className: 'field' }, '自定义研判任务 JSON（可选）', customTasks),
       btnJev,
       jevStatus,
       jevResBox,

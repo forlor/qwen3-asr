@@ -3,37 +3,15 @@
  * Strictly XSS-safe: builds all nodes via textContent and createElement only.
  */
 
-const EMOTION_CN = {
-  calm: 'calm · 平静',
-  anxious: 'anxious · 焦虑',
-  sad: 'sad · 悲伤',
-  angry: 'angry · 愤怒',
-  fearful: 'fearful · 恐惧',
-};
-const LEVEL_CN = {
-  none: 'NONE · 正常',
-  low: 'LOW · 低风险',
-  medium: 'MEDIUM · 中风险',
-  high: 'HIGH · 高风险',
-  critical: 'CRITICAL · 极高危预警',
-};
-const ANOMALY_CN = {
-  sudden_loud_spike: '音量骤升',
-  audio_clipping: '削波失真',
-  mic_muted_or_dead: '静默/无信号',
-  prolonged_silence: '异常长静默',
-  abnormally_fast_speech: '语速过快',
-  heavy_speaker_overlap: '抢话重叠',
-  frequent_interruption: '频繁打断',
-};
-const SCENE_ACOUSTIC_CN = {
-  normal_speech: '正常对话',
-  shouting_conflict: '吼叫冲突',
-  crying_distress: '哭泣呼救',
-  impact_alarm: '撞击警报',
-  whispering: '低声耳语',
-  mic_tamper: '遮麦干扰',
-};
+import {
+  ANOMALY_CN,
+  CATEGORY_CN,
+  EMOTION_CN,
+  RISK_LEVEL_CN,
+  SCENE_ACOUSTIC_CN,
+  TRIGGER_CN,
+  cnLabel,
+} from './helpers.js?v=3';
 
 const $ = (id) => document.getElementById(id);
 
@@ -213,7 +191,7 @@ export class MonitorDashboardUI {
       this.hitWords.add(h.matched_text || h.word);
       const pill = document.createElement('span');
       pill.className = `hit-pill ${h.severity || ''}`;
-      pill.textContent = `${h.word}${h.match_type === 'pinyin' ? '(同音)' : ''} · ${h.category}`;
+      pill.textContent = `${h.word}${h.match_type === 'pinyin' ? '（同音）' : ''} · ${cnLabel(CATEGORY_CN, h.category)}`;
       $('hitPills').appendChild(pill);
     }
     $('hitCountBadge').textContent = `命中敏感词: ${this.hitTotal}`;
@@ -222,17 +200,18 @@ export class MonitorDashboardUI {
 
   updateRiskBanner(level, score, metaText, emotion) {
     $('riskBanner').className = `risk-banner level-${level || 'none'}`;
-    $('riskLevelText').textContent = LEVEL_CN[level] || level;
+    $('riskLevelText').textContent = cnLabel(RISK_LEVEL_CN, level || 'none');
     $('riskScoreNum').textContent = Number(score || 0).toFixed(1);
     if (metaText) $('riskMeta').textContent = metaText;
-    if (emotion) $('emotionValue').textContent = EMOTION_CN[emotion] || emotion;
+    if (emotion) $('emotionValue').textContent = cnLabel(EMOTION_CN, emotion);
   }
 
   updateJevAndAcoustics(ev) {
     const jr = ev.jev_results || {};
-    $('jevWindowMeta').textContent = `${ev.trigger || 'window'} · ${ev.start_sec ?? 0}s - ${ev.end_sec ?? 0}s${ev.jev_degraded ? ' (Jev降级)' : ''}`;
+    const trig = cnLabel(TRIGGER_CN, ev.trigger || 'window');
+    $('jevWindowMeta').textContent = `${trig} · ${ev.start_sec ?? 0}s - ${ev.end_sec ?? 0}s${ev.jev_degraded ? '（Jev降级）' : ''}`;
     if ($('jevSceneBadge') && jr.acoustic_scene?.label) {
-      const lbl = SCENE_ACOUSTIC_CN[jr.acoustic_scene.label] || jr.acoustic_scene.label;
+      const lbl = cnLabel(SCENE_ACOUSTIC_CN, jr.acoustic_scene.label);
       const confPct = Math.round(Number(jr.acoustic_scene.confidence || 0) * 100);
       $('jevSceneBadge').textContent = `声学场景: ${lbl} ${confPct}%`;
     }
@@ -258,7 +237,7 @@ export class MonitorDashboardUI {
         ? `${Number(jr.audio_quality.score).toFixed(1)} / 5`
         : '-- / 5';
     }
-    const anoms = (ac.anomalies || []).map((a) => ANOMALY_CN[a] || a);
+    const anoms = (ac.anomalies || []).map((a) => cnLabel(ANOMALY_CN, a));
     if (ac.transient_impact_detected) anoms.push('撞击瞬态');
     if (ac.mic_blow_detected) anoms.push('低频吹麦风噪');
     if (ac.low_clarity_audio) anoms.push('低清晰度抗误报已启用');
@@ -278,7 +257,8 @@ export class MonitorDashboardUI {
     head.className = 'alert-head';
     const title = document.createElement('span');
     title.className = 'alert-title';
-    title.textContent = `[${(alert.risk_level || '').toUpperCase()} · ${alert.risk_score}分] ${(alert.categories || []).join(' / ') || '风险预警'}`;
+    const cats = (alert.categories || []).map((c) => cnLabel(CATEGORY_CN, c)).join(' / ') || '风险预警';
+    title.textContent = `[${cnLabel(RISK_LEVEL_CN, alert.risk_level || 'medium')} · ${alert.risk_score}分] ${cats}`;
     const ts = document.createElement('span');
     ts.className = 'muted';
     ts.textContent = `${alert.start_sec ?? 0}s - ${alert.end_sec ?? 0}s`;

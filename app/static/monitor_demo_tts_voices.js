@@ -2,7 +2,7 @@
  * Tab 3 (TTS & Zero-Shot Clone) & Tab 4 (Voice Library + Dual-Speaker Extraction).
  */
 
-import { el, fmtTs, setBanner } from './helpers.js';
+import { cnLabel, el, EXTRACT_STATUS_CN, fmtTs, ROLE_CN, setBanner } from './helpers.js?v=3';
 
 export function mountTtsTab(root, ctx) {
   root.textContent = '';
@@ -11,7 +11,7 @@ export function mountTtsTab(root, ctx) {
   const spText = el('textarea', { rows: 4, value: '请大家遵守监规纪律，有困难随时向管教民警反映。' });
   const spInstruct = el('input', { type: 'text', placeholder: '可选提示词（留空保持原声语气，如：用四川话说 / 语气严肃）' });
   const spSpeed = el('input', { type: 'number', min: '0.5', max: '2.0', step: '0.1', value: '1.0' });
-  const spFmt = el('select', {}, el('option', { value: 'wav', textContent: 'wav' }), el('option', { value: 'mp3', textContent: 'mp3' }));
+  const spFmt = el('select', {}, el('option', { value: 'wav', textContent: 'WAV 音频' }), el('option', { value: 'mp3', textContent: 'MP3 音频' }));
   const spProsody = el('input', { type: 'checkbox' });
   const spStatus = el('div', { className: 'status-line', textContent: '就绪 · 选择已入库音色直接合成' });
   const spAudioBox = el('div', { className: 'audio-box hidden' });
@@ -20,9 +20,9 @@ export function mountTtsTab(root, ctx) {
   const clFile = el('input', { type: 'file', accept: 'audio/*,.wav,.mp3,.m4a,.flac' });
   const clPrompt = el('input', { type: 'text', placeholder: '可选参考音频文本（留空自动调用 R2T2 识别）' });
   const clText = el('textarea', { rows: 4, value: '报告警官，刚才测试的零样本音色克隆效果非常自然。' });
-  const clInstruct = el('input', { type: 'text', placeholder: '可选控制提示词（留空走 zero-shot 原声语气）' });
+  const clInstruct = el('input', { type: 'text', placeholder: '可选控制提示词（留空保持原声零样本语气）' });
   const clSpeed = el('input', { type: 'number', min: '0.5', max: '2.0', step: '0.1', value: '1.0' });
-  const clFmt = el('select', {}, el('option', { value: 'wav', textContent: 'wav' }), el('option', { value: 'mp3', textContent: 'mp3' }));
+  const clFmt = el('select', {}, el('option', { value: 'wav', textContent: 'WAV 音频' }), el('option', { value: 'mp3', textContent: 'MP3 音频' }));
   const clProsody = el('input', { type: 'checkbox' });
   const clStatus = el('div', { className: 'status-line', textContent: '就绪 · 上传 3~10 秒单人参考音直接零样本克隆' });
   const clAudioBox = el('div', { className: 'audio-box hidden' });
@@ -102,10 +102,10 @@ export function mountTtsTab(root, ctx) {
         el('label', { className: 'field' }, '选择音色', voiceSel),
         el('label', { className: 'field' }, '格式', spFmt),
         el('label', { className: 'field' }, '语速', spSpeed),
-        el('label', { className: 'chk' }, spProsody, '自动 [breath]/[sigh] 标签'),
+        el('label', { className: 'chk' }, spProsody, '自动添加呼吸/叹气微动作标签'),
       ),
       el('label', { className: 'field' }, '待合成文本', spText),
-      el('label', { className: 'field' }, '情感/方言提示词 instruct（可选）', spInstruct),
+      el('label', { className: 'field' }, '情感/方言提示词（可选）', spInstruct),
       btnSpeech,
       spStatus,
       spAudioBox,
@@ -116,11 +116,11 @@ export function mountTtsTab(root, ctx) {
         el('label', { className: 'field' }, '上传 3~10s 参考音频', clFile),
         el('label', { className: 'field' }, '格式', clFmt),
         el('label', { className: 'field' }, '语速', clSpeed),
-        el('label', { className: 'chk' }, clProsody, '自动语气标签'),
+        el('label', { className: 'chk' }, clProsody, '自动添加呼吸/叹气微动作标签'),
       ),
-      el('label', { className: 'field' }, '参考文本 prompt_text（可选）', clPrompt),
+      el('label', { className: 'field' }, '参考音频文本（可选）', clPrompt),
       el('label', { className: 'field' }, '目标合成文本', clText),
-      el('label', { className: 'field' }, '控制提示词 instruct（可选）', clInstruct),
+      el('label', { className: 'field' }, '情感/风格控制提示词（可选）', clInstruct),
       btnClone,
       clStatus,
       clAudioBox,
@@ -134,8 +134,8 @@ export function mountVoicesTab(root, ctx, { onVoicesChanged }) {
   root.textContent = '';
 
   const extFile = el('input', { type: 'file', accept: 'audio/*,.wav,.mp3,.m4a,.flac' });
-  const extHint = el('input', { type: 'text', placeholder: '可选谈话场景提示（辅助大模型区分 officer / inmate）' });
-  const extAutoRole = el('select', {}, el('option', { value: '', textContent: '仅提取候选人工确认' }), el('option', { value: 'inmate', textContent: '高置信度自动入库: inmate (在押人员)' }), el('option', { value: 'officer', textContent: '高置信度自动入库: officer (民警)' }));
+  const extHint = el('input', { type: 'text', placeholder: '可选谈话场景提示（辅助大模型区分民警与在押人员）' });
+  const extAutoRole = el('select', {}, el('option', { value: '', textContent: '仅提取候选（人工试听确认）' }), el('option', { value: 'inmate', textContent: '高置信度自动入库：在押人员' }), el('option', { value: 'officer', textContent: '高置信度自动入库：民警' }));
   const extName = el('input', { type: 'text', placeholder: '自动入库时的音色名称（可选）' });
   const btnExtract = el('button', { type: 'button', className: 'btn primary', textContent: '提取双人谈话音色 (/v1/voices/extract)' });
   const extStatus = el('div', { className: 'status-line', textContent: '就绪 · 支持单声道混音或双声道民警/罪犯谈话录音自动角色识别与独白切片' });
@@ -143,7 +143,7 @@ export function mountVoicesTab(root, ctx, { onVoicesChanged }) {
 
   const regFile = el('input', { type: 'file', accept: 'audio/*,.wav,.mp3,.m4a,.flac' });
   const regName = el('input', { type: 'text', placeholder: '音色名称（必填）' });
-  const regRole = el('select', {}, el('option', { value: 'inmate', textContent: 'inmate' }), el('option', { value: 'officer', textContent: 'officer' }), el('option', { value: 'custom', textContent: 'custom' }));
+  const regRole = el('select', {}, el('option', { value: 'inmate', textContent: '在押人员' }), el('option', { value: 'officer', textContent: '民警' }), el('option', { value: 'custom', textContent: '自定义' }));
   const regPrompt = el('input', { type: 'text', placeholder: '可选参考文本（留空自动识别）' });
   const btnReg = el('button', { type: 'button', className: 'btn secondary', textContent: '注册单人音色 (/v1/voices)' });
 
@@ -173,7 +173,7 @@ export function mountVoicesTab(root, ctx, { onVoicesChanged }) {
         listBox.appendChild(el('div', { className: 'voice-card' },
           el('div', { className: 'kv-row' },
             el('strong', { textContent: `${v.name} ` }),
-            el('span', { className: 'pill ok', textContent: v.role || 'custom' }),
+            el('span', { className: 'pill ok', textContent: cnLabel(ROLE_CN, v.role || 'custom') }),
             el('span', { className: 'muted', textContent: `${v.voice_id.slice(0, 10)} · ${fmtTs(v.created_at)}` }),
           ),
           v.prompt_text ? el('div', { className: 'muted', textContent: `参考文本：${v.prompt_text}` }) : null,
@@ -195,14 +195,20 @@ export function mountVoicesTab(root, ctx, { onVoicesChanged }) {
       if (extName.value.trim()) fd.append('register_name', extName.value.trim());
       if (extHint.value.trim()) fd.append('context_hint', extHint.value.trim());
       const res = await ctx.fetchJson('/v1/voices/extract', { method: 'POST', body: fd });
-      setBanner(extStatus, `✅ 提取完成：状态 ${res.status}，共发现 ${(res.candidates || []).length} 位候选说话人`);
+      setBanner(extStatus, `✅ 提取完成：状态 ${cnLabel(EXTRACT_STATUS_CN, res.status)}，共发现 ${(res.candidates || []).length} 位候选说话人`);
       candBox.textContent = '';
       for (const c of res.candidates || []) {
+        const role = c.role || c.predicted_role || 'unknown';
+        const roleLabel = cnLabel(ROLE_CN, role);
+        const conf = c.confidence ?? c.role_confidence ?? 0;
+        const dur = c.duration_sec ?? c.monologue_sec ?? 0;
+        const reason = c.reason || c.role_reason || '';
+        const excerpt = c.prompt_text || c.text_excerpt || '';
         const audio = el('audio', { controls: true, preload: 'none' });
         ctx.attachAuthAudio(audio, `/v1/voices/extract/${res.extract_id}/candidates/${encodeURIComponent(c.speaker_label)}/sample`);
-        const nameInput = el('input', { type: 'text', value: `${c.predicted_role || 'spk'}_${c.speaker_label}`, style: { width: '140px' } });
-        const rolePick = el('select', {}, el('option', { value: 'inmate', textContent: 'inmate' }), el('option', { value: 'officer', textContent: 'officer' }), el('option', { value: 'custom', textContent: 'custom' }));
-        if (['inmate', 'officer'].includes(c.predicted_role)) rolePick.value = c.predicted_role;
+        const nameInput = el('input', { type: 'text', value: `${roleLabel}_${c.speaker_label}`, style: { width: '140px' } });
+        const rolePick = el('select', {}, el('option', { value: 'inmate', textContent: '在押人员' }), el('option', { value: 'officer', textContent: '民警' }), el('option', { value: 'custom', textContent: '自定义' }));
+        if (['inmate', 'officer'].includes(role)) rolePick.value = role;
         const confirmBtn = el('button', {
           type: 'button', className: 'btn primary small', textContent: '确认入库',
           onclick: async () => {
@@ -224,16 +230,16 @@ export function mountVoicesTab(root, ctx, { onVoicesChanged }) {
         });
         candBox.appendChild(el('div', { className: 'voice-card' },
           el('div', { className: 'kv-row' },
-            el('strong', { textContent: `${c.speaker_label} → ${c.predicted_role || 'unknown'}` }),
-            el('span', { className: 'pill ok', textContent: `置信度 ${Math.round(Number(c.role_confidence || 0) * 100)}%` }),
-            el('span', { className: 'muted', textContent: `纯净独白 ${Number(c.monologue_sec || 0).toFixed(1)}s` }),
+            el('strong', { textContent: `${c.speaker_label} → ${roleLabel}` }),
+            el('span', { className: 'pill ok', textContent: `置信度 ${Math.round(Number(conf) * 100)}%` }),
+            el('span', { className: 'muted', textContent: `纯净独白 ${Number(dur).toFixed(1)}s` }),
           ),
-          c.role_reason ? el('div', { className: 'muted', textContent: c.role_reason }) : null,
-          c.text_excerpt ? el('div', { className: 'muted', textContent: `示例文本：${c.text_excerpt}` }) : null,
+          reason ? el('div', { className: 'muted', textContent: reason }) : null,
+          excerpt ? el('div', { className: 'muted', textContent: `示例文本：${excerpt}` }) : null,
           el('div', { className: 'alert-actions' }, audio, nameInput, rolePick, confirmBtn),
         ));
       }
-      if (res.registered_voice) {
+      if (res.auto_registered_voice_id || res.registered_voice) {
         await loadList();
         onVoicesChanged?.();
       }
